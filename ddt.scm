@@ -1,14 +1,16 @@
 ;; ddt: a drop-down terminal for Helix.
 ;;
 ;; C-\ (configurable) drops a terminal running your shell over the editor;
-;; the same key hides it again, and the shell keeps running. The pane takes
-;; a third of the screen.
+;; the same key hides it again, and the shell keeps running. The pane opens
+;; a third of the screen tall and grows or shrinks in thirds.
 ;;
 ;; Load from init.scm:
 ;;   (require "ddt/ddt.scm")
 ;; Optional configuration (these are the defaults):
 ;;   (ddt-configure! #:key "C-\\"         ; toggles the terminal, #f: no key
-;;                   #:shell #f)          ; argv, e.g. '("zsh" "-l"); #f: $SHELL
+;;                   #:height 1           ; opening height, in thirds (1-3)
+;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
+;;                   #:keys (hash 'grow "A-k" 'shrink "A-j")))
 
 (require "helix/misc.scm")
 (require "helix/static.scm")
@@ -20,6 +22,8 @@
 (require "ddt/view.scm")
 
 (provide ddt-toggle
+         ddt-grow
+         ddt-shrink
          ddt-close
          ddt-configure!)
 
@@ -28,19 +32,42 @@
 
 (define *key* "C-\\")
 (define *key-spec* (parse-key *key*))
+(define *start-height* 1)
 (define *shell* #f)
-;; The pane's height, in thirds of the screen.
+;; The pane's height in thirds of the screen (1-3).
 (define *thirds* 1)
+
+(define DEFAULT-KEYS
+  (hash 'grow
+        "A-k"
+        'shrink
+        "A-j"))
+
+;; action symbol -> parsed key
+(define *pane-keys* '())
+
+(define (set-pane-keys! keys)
+  (set! *pane-keys*
+        (map (lambda (action)
+               (cons action (parse-key (or (hash-try-get keys action) (hash-ref DEFAULT-KEYS action)))))
+             (list 'grow 'shrink))))
+
+(set-pane-keys! (hash))
 
 (define *started?* #f)
 
 ;;@doc
-;; Configure ddt (all keys optional).
+;; Configure ddt (all keys optional). #:keys only needs the keys you change.
 (define (ddt-configure! #:key [key *key*]
-                        #:shell [shell *shell*])
+                        #:height [height *start-height*]
+                        #:shell [shell *shell*]
+                        #:keys [keys (hash)])
   (set! *key* key)
   (set! *key-spec* (and key (parse-key key)))
+  (set! *start-height* (max 1 (min 3 height)))
+  (set! *thirds* *start-height*)
   (set! *shell* shell)
+  (set-pane-keys! keys)
   ;; Called after start-up: bind the new key now.
   (when *started?*
     (bind-toggle-key!)))
@@ -183,7 +210,9 @@
          [w (area-width p)]
          [base (theme-scope-ref "ui.statusline")]
          [selected (theme-scope-ref "ui.statusline.select")]
-         [right (string-append (or *key* "")
+         [right (string-append (number->string *thirds*)
+                               "/3  "
+                               (or *key* "")
                                " hides ")])
     (frame-set-string! buf x0 y (make-string w #\space) base)
     (let loop ([ss *sessions*]
@@ -212,6 +241,13 @@
       (term-cursor-at (Session-term *active*) *term-area*)
       #f))
 
+(define (pane-action event)
+  (let loop ([ks *pane-keys*])
+    (cond
+      [(null? ks) #f]
+      [(key-matches? (cdr (car ks)) event) (car (car ks))]
+      [else (loop (cdr ks))])))
+
 (define (handle-pane-event _state event)
   (when *active*
     (let ([t (Session-term *active*)])
@@ -228,7 +264,11 @@
         [(key-event? event)
          (if (and *key-spec* (key-matches? *key-spec* event))
              (ddt-toggle)
-             (forward-key! t event))]
+             (let ([action (pane-action event)])
+               (cond
+                 [(equal? action 'grow) (ddt-grow)]
+                 [(equal? action 'shrink) (ddt-shrink)]
+                 [else (forward-key! t event)])))]
         [else void])
       (set-Session-idle! *active* 0)))
   event-result/consume)
@@ -265,6 +305,21 @@
   (cond
     [*shown?* (hide-pane!)]
     [else (show-profile! (active-profile))]))
+
+;;@doc
+;; Make the terminal a third taller (up to the full screen).
+(define (ddt-grow)
+  (if *shown?*
+      (set! *thirds* (min 3 (+ *thirds* 1)))
+      (ddt-toggle)))
+
+;;@doc
+;; Make the terminal a third shorter; from a third, hide it.
+(define (ddt-shrink)
+  (cond
+    [(not *shown?*) void]
+    [(<= *thirds* 1) (hide-pane!)]
+    [else (set! *thirds* (- *thirds* 1))]))
 
 ;;@doc
 ;; End the current terminal.
