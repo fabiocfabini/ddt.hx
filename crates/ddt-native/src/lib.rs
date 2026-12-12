@@ -1,14 +1,469 @@
-//! ddt native module: a PTY plus a VT100 screen that a Steel component
-//! draws inside Helix. Exposed to Scheme as `ddt/native` via
+//! ddt native module: a PTY plus a VT100 screen (vt100) that a Steel
+//! component draws inside Helix. Exposed to Scheme as `ddt/native` via
 //! `#%require-dylib "libddt_native"`.
 
-use steel::steel_vm::ffi::FFIModule;
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::sync::{Arc, Mutex};
 
+use abi_stable::std_types::RString;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use steel::rvals::Custom;
+use steel::steel_vm::ffi::{FFIModule, FFIValue, RegisterFFIFn};
+
+pub mod hooks;
 pub mod keys;
 pub mod mouse;
+
+use hooks::Hooks;
+
+/// Lines of history kept per terminal.
+const SCROLLBACK: usize = 5000;
 
 steel::declare_module!(create_module);
 
 fn create_module() -> FFIModule {
-    FFIModule::new("ddt/native")
+    let mut module = FFIModule::new("ddt/native");
+    module
+        .register_fn("term-spawn", Term::spawn)
+        .register_fn("term-key!", Term::key)
+        .register_fn("term-mouse!", Term::mouse)
+        .register_fn("term-paste!", Term::paste)
+        .register_fn("term-resize!", Term::resize)
+        .register_fn("term-take-dirty!", Term::take_dirty)
+        .register_fn("term-exit-code", Term::exit_code)
+        .register_fn("term-cursor", Term::cursor)
+        .register_fn("term-runs", Term::runs)
+        .register_fn("term-kill!", Term::kill);
+    module
+}
+
+struct State {
+    parser: vt100::Parser<Hooks>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    dirty: bool,
+    exit: Option<i32>,
+    /// Set by the reader at EOF; the exit code is reported only after it.
+    eof: bool,
+}
+
+impl State {
+    fn send(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        self.writer.write_all(bytes).is_ok() && self.writer.flush().is_ok()
+    }
+}
+
+fn nz(n: usize) -> NonZeroU16 {
+    NonZeroU16::new(n.clamp(1, u16::MAX as usize) as u16).unwrap()
+}
+
+#[derive(Clone)]
+pub struct Term(Arc<Mutex<State>>);
+
+impl Custom for Term {}
+
+impl Term {
+    /// `(term-spawn (list "prog" "arg" ...) rows cols cwd env)`: cwd "" is
+    /// Helix's current directory; env is a list of "NAME=value" added to
+    /// Helix's environment.
+    fn spawn(
+        argv: Vec<String>,
+        rows: usize,
+        cols: usize,
+        cwd: String,
+        env: Vec<String>,
+    ) -> Result<Term, String> {
+        let cwd = if cwd.is_empty() {
+            std::env::current_dir().ok()
+        } else {
+            Some(cwd.into())
+        };
+        Self::spawn_in(argv, rows, cols, cwd, &env)
+    }
+
+    fn spawn_in(
+        argv: Vec<String>,
+        rows: usize,
+        cols: usize,
+        cwd: Option<std::path::PathBuf>,
+        env: &[String],
+    ) -> Result<Term, String> {
+        let (prog, args) = argv.split_first().ok_or("empty command")?;
+        let (rows, cols) = (nz(rows), nz(cols));
+        let size = PtySize {
+            rows: rows.get(),
+            cols: cols.get(),
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = native_pty_system()
+            .openpty(size)
+            .map_err(|e| format!("openpty: {e}"))?;
+        let path = std::env::var_os("PATH");
+        let program = resolve_program(prog, path.as_deref())
+            .ok_or_else(|| format!("`{prog}` wasn't found on your PATH"))?;
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        if let Some(cwd) = cwd {
+            cmd.cwd(cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("HX_DDT", "1");
+        for kv in env {
+            if let Some((k, v)) = kv.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("spawn {prog}: {e}"))?;
+        drop(pair.slave);
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("pty reader: {e}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("pty writer: {e}"))?;
+        let killer = child.clone_killer();
+        let state = Arc::new(Mutex::new(State {
+            parser: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, Hooks::default()),
+            writer,
+            master: pair.master,
+            killer,
+            dirty: true,
+            exit: None,
+            eof: false,
+        }));
+
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut s = st.lock().unwrap();
+                        s.parser.process(&buf[..n]);
+                        let replies = std::mem::take(&mut s.parser.callbacks_mut().replies);
+                        if !replies.is_empty() {
+                            let _ = s.writer.write_all(&replies);
+                            let _ = s.writer.flush();
+                        }
+                        s.dirty = true;
+                    }
+                }
+            }
+            let mut s = st.lock().unwrap();
+            s.eof = true;
+            s.dirty = true;
+        });
+
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let code = wait_code(&mut *child);
+            let mut s = st.lock().unwrap();
+            s.exit = Some(code);
+            s.dirty = true;
+        });
+
+        Ok(Term(state))
+    }
+
+    /// `(term-key! t name char mods)`: name is "char", "enter", "f5", ...;
+    /// mods are Helix's KeyModifiers bits.
+    fn key(&self, name: String, ch: String, mods: isize) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let app_cursor = s.parser.screen().application_cursor();
+        let bytes = keys::encode(&name, ch.chars().next(), mods as u8, app_cursor);
+        s.send(&bytes)
+    }
+
+    /// `(term-mouse! t kind row col mods)`: kind as Helix's `event-mouse-kind`,
+    /// row/col 0-based inside the terminal. #f when the program didn't ask
+    /// for mouse reports (or not for this kind).
+    fn mouse(&self, kind: isize, row: isize, col: isize, mods: isize) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let screen = s.parser.screen();
+        let bytes = mouse::encode(
+            kind as u8,
+            row.max(0) as u16,
+            col.max(0) as u16,
+            mods as u8,
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+        );
+        s.send(&bytes)
+    }
+
+    fn paste(&self, text: String) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let bracketed = s.parser.screen().bracketed_paste();
+        let mut out = Vec::new();
+        if bracketed {
+            out.extend_from_slice(b"\x1b[200~");
+        }
+        out.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+        if bracketed {
+            out.extend_from_slice(b"\x1b[201~");
+        }
+        s.send(&out)
+    }
+
+    fn resize(&self, rows: usize, cols: usize) {
+        let mut s = self.0.lock().unwrap();
+        let (rows, cols) = (nz(rows), nz(cols));
+        if s.parser.screen().size() == (rows, cols) {
+            return;
+        }
+        s.parser.set_size(rows, cols);
+        let _ = s.master.resize(PtySize {
+            rows: rows.get(),
+            cols: cols.get(),
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        s.dirty = true;
+    }
+
+    fn take_dirty(&self) -> bool {
+        let mut s = self.0.lock().unwrap();
+        std::mem::replace(&mut s.dirty, false)
+    }
+
+    /// Exit code once the program has exited and its output is drained.
+    fn exit_code(&self) -> Option<isize> {
+        let s = self.0.lock().unwrap();
+        match (s.exit, s.eof) {
+            (Some(c), true) => Some(c as isize),
+            _ => None,
+        }
+    }
+
+    fn kill(&self) {
+        let _ = self.0.lock().unwrap().killer.kill();
+    }
+
+    /// `#(row col visible?)`
+    fn cursor(&self) -> Vec<FFIValue> {
+        let s = self.0.lock().unwrap();
+        let screen = s.parser.screen();
+        let (r, c) = screen.cursor_position();
+        vec![
+            FFIValue::IntV(r as isize),
+            FFIValue::IntV(c as isize),
+            FFIValue::BoolV(!screen.hide_cursor()),
+        ]
+    }
+
+    /// The visible screen as styled runs: a flat vector of
+    /// `#(row col text fg bg flags)`. Colours: -1 default, 0-255 indexed,
+    /// 256 + 0xRRGGBB truecolour. Flags: 1 bold, 2 italic, 4 underline,
+    /// 8 inverse, 16 dim.
+    fn runs(&self) -> Vec<FFIValue> {
+        let s = self.0.lock().unwrap();
+        render::runs(s.parser.screen())
+            .into_iter()
+            .map(|r| {
+                FFIValue::Vector(
+                    vec![
+                        FFIValue::IntV(r.row as isize),
+                        FFIValue::IntV(r.col as isize),
+                        FFIValue::StringV(RString::from(r.text)),
+                        FFIValue::IntV(r.fg as isize),
+                        FFIValue::IntV(r.bg as isize),
+                        FFIValue::IntV(r.flags as isize),
+                    ]
+                    .into(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// `prog` as a path: as given if it has a `/`, else the first executable
+/// file of that name on `path`. portable-pty would look in the current
+/// directory first, so a project with a `docker` folder would run that.
+fn resolve_program(prog: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if prog.contains('/') {
+        return Some(prog.into());
+    }
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(prog))
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+fn wait_code(child: &mut (dyn Child + Send + Sync)) -> i32 {
+    match child.wait() {
+        Ok(status) => status.exit_code() as i32,
+        Err(_) => 1,
+    }
+}
+
+pub mod render {
+    pub struct Run {
+        pub row: u16,
+        pub col: u16,
+        pub text: String,
+        pub fg: i64,
+        pub bg: i64,
+        pub flags: u8,
+    }
+
+    fn color(c: vt100::Color) -> i64 {
+        match c {
+            vt100::Color::Default => -1,
+            vt100::Color::Idx(i) => i as i64,
+            vt100::Color::Rgb(r, g, b) => 256 + ((r as i64) << 16 | (g as i64) << 8 | b as i64),
+        }
+    }
+
+    pub fn runs(screen: &vt100::Screen) -> Vec<Run> {
+        let (rows, cols) = screen.size();
+        let mut out = Vec::new();
+        for row in 0..rows.get() {
+            let mut cur: Option<Run> = None;
+            for col in 0..cols.get() {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let flags = (cell.bold() as u8)
+                    | (cell.italic() as u8) << 1
+                    | (cell.underline() as u8) << 2
+                    | (cell.inverse() as u8) << 3
+                    | (cell.dim() as u8) << 4;
+                let (fg, bg) = (color(cell.fgcolor()), color(cell.bgcolor()));
+                let contents = cell.contents();
+                let text: &str = if contents.is_empty() { " " } else { contents };
+                match &mut cur {
+                    Some(r) if r.fg == fg && r.bg == bg && r.flags == flags => {
+                        r.text.push_str(text)
+                    }
+                    _ => {
+                        if let Some(r) = cur.take() {
+                            out.push(r);
+                        }
+                        cur = Some(Run {
+                            row,
+                            col,
+                            text: text.to_string(),
+                            fg,
+                            bg,
+                            flags,
+                        });
+                    }
+                }
+            }
+            if let Some(r) = cur {
+                out.push(r);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_exit(t: &Term) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while t.exit_code().is_none() {
+            assert!(Instant::now() < deadline, "no exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn sh(script: &str, rows: usize, env: &[String]) -> Term {
+        let dir = std::env::temp_dir();
+        Term::spawn_in(
+            vec!["sh".into(), "-c".into(), script.into()],
+            rows,
+            40,
+            Some(dir),
+            env,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolves_programs_on_path_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("c"),
+        );
+        // a: a directory of that name, b: a file that isn't executable,
+        // c: the program.
+        std::fs::create_dir_all(a.join("prog")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("prog"), "").unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("prog"), "").unwrap();
+        std::fs::set_permissions(c.join("prog"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&a, &b, &c]).unwrap();
+        assert_eq!(resolve_program("prog", Some(&path)), Some(c.join("prog")));
+        assert_eq!(resolve_program("nope", Some(&path)), None);
+        assert_eq!(resolve_program("nope", None), None);
+        assert_eq!(
+            resolve_program("/usr/bin/env", None),
+            Some("/usr/bin/env".into())
+        );
+    }
+
+    /// A program the terminal runs is found on PATH, even when the current
+    /// directory has an entry of that name.
+    #[test]
+    fn programs_are_not_taken_from_the_current_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sh")).unwrap();
+        let t = Term::spawn_in(
+            vec!["sh".into(), "-c".into(), "echo started-ok".into()],
+            5,
+            40,
+            Some(dir.path().to_path_buf()),
+            &[],
+        )
+        .unwrap();
+        wait_exit(&t);
+        let screen = t.0.lock().unwrap().parser.screen().contents();
+        assert!(screen.contains("started-ok"), "{screen}");
+        assert_eq!(t.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn env_and_marker_reach_the_program() {
+        let t = sh("echo \"$HX_DDT:$DDT_TEST\"", 5, &["DDT_TEST=hello".into()]);
+        wait_exit(&t);
+        let screen = t.0.lock().unwrap().parser.screen().contents();
+        assert!(screen.contains("1:hello"), "{screen}");
+    }
+
+    #[test]
+    fn runs_carry_dim_and_colours() {
+        let t = sh("printf '\\033[2;31mdim\\033[0m plain'", 3, &[]);
+        wait_exit(&t);
+        let s = t.0.lock().unwrap();
+        let runs = render::runs(s.parser.screen());
+        let dim = runs.iter().find(|r| r.text.starts_with("dim")).unwrap();
+        assert_eq!(dim.fg, 1);
+        assert_eq!(dim.flags & 16, 16);
+    }
 }
