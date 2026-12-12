@@ -1,0 +1,282 @@
+;; ddt: a drop-down terminal for Helix.
+;;
+;; C-\ (configurable) drops a terminal running your shell over the editor;
+;; the same key hides it again, and the shell keeps running. The pane takes
+;; a third of the screen.
+;;
+;; Load from init.scm:
+;;   (require "ddt/ddt.scm")
+;; Optional configuration (these are the defaults):
+;;   (ddt-configure! #:key "C-\\"         ; toggles the terminal, #f: no key
+;;                   #:shell #f)          ; argv, e.g. '("zsh" "-l"); #f: $SHELL
+
+(require "helix/misc.scm")
+(require "helix/static.scm")
+(require "helix/keymaps.scm")
+(require-builtin helix/components)
+
+(require "ddt/native.scm")
+(require "ddt/keyspec.scm")
+(require "ddt/view.scm")
+
+(provide ddt-toggle
+         ddt-close
+         ddt-configure!)
+
+;; ---------------------------------------------------------------------------
+;; Configuration
+
+(define *key* "C-\\")
+(define *key-spec* (parse-key *key*))
+(define *shell* #f)
+;; The pane's height, in thirds of the screen.
+(define *thirds* 1)
+
+(define *started?* #f)
+
+;;@doc
+;; Configure ddt (all keys optional).
+(define (ddt-configure! #:key [key *key*]
+                        #:shell [shell *shell*])
+  (set! *key* key)
+  (set! *key-spec* (and key (parse-key key)))
+  (set! *shell* shell)
+  ;; Called after start-up: bind the new key now.
+  (when *started?*
+    (bind-toggle-key!)))
+
+(define (bind-toggle-key!)
+  (when *key*
+    (let ([binding (foldl (lambda (k h) (hash-insert h k ":ddt-toggle")) (hash) (helix-key-strings *key*))])
+      (add-global-keybinding (hash "normal" binding "insert" binding "select" binding)))))
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+
+(define (env name)
+  (let ([r (maybe-get-env-var name)])
+    (if (Ok? r) (Ok->value r) #f)))
+
+(define (non-empty s)
+  (and (string? s) (> (string-length s) 0) s))
+
+(define (basename path)
+  (let ([parts (filter non-empty (split-many path "/"))])
+    (if (null? parts) path (last parts))))
+
+(define (as-list v)
+  (if (vector? v) (vector->list v) v))
+
+(define (error-text err)
+  (let* ([s (cond
+              [(string? err) err]
+              [(error-object? err) (error-object-message err)]
+              [else (to-string err)])]
+         [n (string-length s)])
+    (if (and (>= n 2) (starts-with? s "\"") (ends-with? s "\""))
+        (substring s 1 (- n 1))
+        s)))
+
+;; ---------------------------------------------------------------------------
+;; Profiles: what a new terminal runs.
+
+;; name: string; label: tab label (#f: the program's name); argv: thunk ->
+;; list of strings; active?: thunk; cwd: thunk -> directory or "".
+(struct Profile (name label argv active? cwd))
+
+(define (shell-argv)
+  (or *shell* (list (or (non-empty (env "SHELL")) "/bin/sh"))))
+
+(define HOST
+  (Profile "host"
+           #f
+           shell-argv
+           (lambda () #t)
+           (lambda () (get-helix-cwd))))
+
+;; The kind of terminal to open now.
+(define (active-profile)
+  HOST)
+
+;; ---------------------------------------------------------------------------
+;; Sessions: the terminals behind the pane. Hidden ones keep running.
+
+(struct Session (term profile name idle) #:mutable)
+
+(define *sessions* '())
+(define *active* #f)
+(define *shown?* #f)
+;; Where the terminal was last drawn (for the mouse and the cursor).
+(define *pane-area* #f)
+(define *term-area* #f)
+
+(define (session-label s)
+  (Session-name s))
+
+(define (spawn-session! profile)
+  (with-handler
+   (lambda (err)
+     (set-error! (string-append "ddt: the terminal couldn't be started: " (error-text err)))
+     #f)
+   (let ([argv (as-list ((Profile-argv profile)))])
+     (if (or (not argv) (null? argv))
+         (begin
+           (set-error! "ddt: nothing to run for this terminal")
+           #f)
+         (let* ([t (term-spawn argv 10 80 (or ((Profile-cwd profile)) "") '())]
+                [s (Session t profile (or (Profile-label profile) (basename (car argv))) 0)])
+           (set! *sessions* (append *sessions* (list s)))
+           (poll-session! s)
+           s)))))
+
+(define (last-of-profile profile)
+  (let loop ([ss (reverse *sessions*)])
+    (cond
+      [(null? ss) #f]
+      [(eq? (Session-profile (car ss)) profile) (car ss)]
+      [else (loop (cdr ss))])))
+
+(define (remove-session! s)
+  (set! *sessions* (filter (lambda (x) (not (eq? x s))) *sessions*))
+  (when (eq? s *active*)
+    (set! *active*
+          (or (last-of-profile (Session-profile s))
+              (if (null? *sessions*) #f (last *sessions*))))
+    (unless *active*
+      (hide-pane!))))
+
+;; Fast while output flows in the terminal on screen, slower when idle or
+;; hidden. Every callback makes Helix redraw.
+(define (poll-session! s)
+  (define t (Session-term s))
+  (define code (term-exit-code t))
+  (cond
+    [code (remove-session! s)]
+    [else
+     (if (term-take-dirty! t)
+         (set-Session-idle! s 0)
+         (set-Session-idle! s (+ 1 (Session-idle s))))
+     (enqueue-thread-local-callback-with-delay
+      (cond
+        [(not (and *shown?* (eq? s *active*))) 250]
+        [(< (Session-idle s) 30) 16]
+        [else 100])
+      (lambda () (poll-session! s)))]))
+
+;; ---------------------------------------------------------------------------
+;; The pane
+
+(define (pane-area rect)
+  (let* ([h (area-height rect)]
+         [ph (if (>= *thirds* 3)
+                 h
+                 (min h (max 3 (quotient (* h *thirds*) 3))))])
+    (area (area-x rect) (+ (area-y rect) (- h ph)) (area-width rect) ph)))
+
+;; The terminal part of the pane: all but the title row at the top.
+(define (term-area p)
+  (area (area-x p) (+ 1 (area-y p)) (area-width p) (max 1 (- (area-height p) 1))))
+
+(define (draw-title! buf p)
+  (let* ([y (area-y p)]
+         [x0 (area-x p)]
+         [w (area-width p)]
+         [base (theme-scope-ref "ui.statusline")]
+         [selected (theme-scope-ref "ui.statusline.select")]
+         [right (string-append (or *key* "")
+                               " hides ")])
+    (frame-set-string! buf x0 y (make-string w #\space) base)
+    (let loop ([ss *sessions*]
+               [i 1]
+               [x (+ x0 1)])
+      (unless (null? ss)
+        (let* ([s (car ss)]
+               [label (string-append " " (number->string i) " " (session-label s) " ")])
+          (when (< (+ x (string-length label)) (- (+ x0 w) (string-length right)))
+            (frame-set-string! buf x y label (if (eq? s *active*) selected base))
+            (loop (cdr ss) (+ i 1) (+ x (string-length label) 1))))))
+    (frame-set-string! buf (max x0 (- (+ x0 w) (string-length right))) y right base)))
+
+(define (render-pane _state rect buf)
+  (when *active*
+    (let* ([p (pane-area rect)]
+           [r (term-area p)])
+      (set! *pane-area* p)
+      (set! *term-area* r)
+      (buffer/clear buf p)
+      (draw-title! buf p)
+      (draw-term! (Session-term *active*) r buf))))
+
+(define (cursor-pane _state _rect)
+  (if (and *active* *term-area*)
+      (term-cursor-at (Session-term *active*) *term-area*)
+      #f))
+
+(define (handle-pane-event _state event)
+  (when *active*
+    (let ([t (Session-term *active*)])
+      (cond
+        [(paste-event? event) (term-paste! t (paste-event-string event))]
+        [(mouse-event? event)
+         (let ([kind (event-mouse-kind event)])
+           (cond
+             [(not (mouse-in-rect? event *pane-area*))
+              ;; A click on the editor hides the pane.
+              (when (and kind (<= kind 2))
+                (hide-pane!))]
+             [else (forward-mouse! t *term-area* event)]))]
+        [(key-event? event)
+         (if (and *key-spec* (key-matches? *key-spec* event))
+             (ddt-toggle)
+             (forward-key! t event))]
+        [else void])
+      (set-Session-idle! *active* 0)))
+  event-result/consume)
+
+(define (show-pane!)
+  (unless *shown?*
+    (set! *shown?* #t)
+    (push-component! (new-component! "ddt-pane"
+                                      'pane
+                                      render-pane
+                                      (hash "handle_event" handle-pane-event "cursor" cursor-pane)))))
+
+(define (hide-pane!)
+  (when *shown?*
+    (set! *shown?* #f)
+    (pop-last-component-by-name! "ddt-pane")))
+
+;; Show `profile`'s terminal: the current one if it is of that profile, else
+;; its most recent, else a new one.
+(define (show-profile! profile)
+  (let ([s (or (and *active* (eq? (Session-profile *active*) profile) *active*)
+               (last-of-profile profile)
+               (spawn-session! profile))])
+    (when s
+      (set! *active* s)
+      (show-pane!))))
+
+;; ---------------------------------------------------------------------------
+;; Commands
+
+;;@doc
+;; Show or hide the terminal.
+(define (ddt-toggle)
+  (cond
+    [*shown?* (hide-pane!)]
+    [else (show-profile! (active-profile))]))
+
+;;@doc
+;; End the current terminal.
+(define (ddt-close)
+  (when *active*
+    (term-kill! (Session-term *active*)))
+  void)
+
+;; ---------------------------------------------------------------------------
+;; Start-up: delayed so init.scm's ddt-configure! has run first.
+
+(enqueue-thread-local-callback-with-delay 500
+                                          (lambda ()
+                                            (set! *started?* #t)
+                                            (bind-toggle-key!)))

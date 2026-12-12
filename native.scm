@@ -1,0 +1,23 @@
+;; ddt: the native library (ddt-native), loaded once.
+(#%require-dylib "libddt_native"
+                 (only-in term-spawn
+                          term-key!
+                          term-mouse!
+                          term-paste!
+                          term-resize!
+                          term-take-dirty!
+                          term-exit-code
+                          term-cursor
+                          term-runs
+                          term-kill!))
+
+(provide term-spawn
+         term-key!
+         term-mouse!
+         term-paste!
+         term-resize!
+         term-take-dirty!
+         term-exit-code
+         term-cursor
+         term-runs
+         term-kill!)
