@@ -1,0 +1,16 @@
+[package]
+name = "ddt-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "ddt native Steel module: a PTY and a VT100 screen for Helix"
+
+[lib]
+name = "ddt_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Must be the exact steel revision (and features) the Helix fork links, or
+# the dylib's ABI won't match.
+steel-core = { git = "https://github.com/mattwparas/steel.git", rev = "b4c8eb61d75926527ef56a15d61ef09cc7a1bbc2", features = ["anyhow", "dylibs", "sync", "biased", "imbl"] }
+abi_stable = "0.11.1"
