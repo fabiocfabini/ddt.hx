@@ -5,6 +5,7 @@
 use steel::steel_vm::ffi::FFIModule;
 
 pub mod keys;
+pub mod mouse;
 
 steel::declare_module!(create_module);
 
