@@ -9,7 +9,8 @@
                           term-exit-code
                           term-cursor
                           term-runs
-                          term-kill!))
+                          term-kill!
+                          term-title))
 
 (provide term-spawn
          term-key!
@@ -20,4 +21,5 @@
          term-exit-code
          term-cursor
          term-runs
-         term-kill!)
+         term-kill!
+         term-title)

@@ -10,7 +10,8 @@
 ;;   (ddt-configure! #:key "C-\\"         ; toggles the terminal, #f: no key
 ;;                   #:height 1           ; opening height, in thirds (1-3)
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
-;;                   #:keys (hash 'grow "A-k" 'shrink "A-j")))
+;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
+;;                                'grow "A-k" 'shrink "A-j"))
 
 (require "helix/misc.scm")
 (require "helix/static.scm")
@@ -22,6 +23,9 @@
 (require "ddt/view.scm")
 
 (provide ddt-toggle
+         ddt-new
+         ddt-next
+         ddt-prev
          ddt-grow
          ddt-shrink
          ddt-close
@@ -38,7 +42,13 @@
 (define *thirds* 1)
 
 (define DEFAULT-KEYS
-  (hash 'grow
+  (hash 'new
+        "A-t"
+        'next
+        "A-l"
+        'prev
+        "A-h"
+        'grow
         "A-k"
         'shrink
         "A-j"))
@@ -50,7 +60,7 @@
   (set! *pane-keys*
         (map (lambda (action)
                (cons action (parse-key (or (hash-try-get keys action) (hash-ref DEFAULT-KEYS action)))))
-             (list 'grow 'shrink))))
+             (list 'new 'next 'prev 'grow 'shrink))))
 
 (set-pane-keys! (hash))
 
@@ -104,6 +114,19 @@
         (substring s 1 (- n 1))
         s)))
 
+(define (truncate s n)
+  (if (> (string-length s) n)
+      (string-append (substring s 0 (- n 1)) "…")
+      s))
+
+(define (index-of x lst)
+  (let loop ([l lst]
+             [i 0])
+    (cond
+      [(null? l) #f]
+      [(eq? (car l) x) i]
+      [else (loop (cdr l) (+ i 1))])))
+
 ;; ---------------------------------------------------------------------------
 ;; Profiles: what a new terminal runs.
 
@@ -126,7 +149,7 @@
   HOST)
 
 ;; ---------------------------------------------------------------------------
-;; Sessions: the terminals behind the pane. Hidden ones keep running.
+;; Sessions: the terminals behind the pane's tabs. Hidden ones keep running.
 
 (struct Session (term profile name idle) #:mutable)
 
@@ -138,7 +161,9 @@
 (define *term-area* #f)
 
 (define (session-label s)
-  (Session-name s))
+  (let* ([title (non-empty (term-title (Session-term s)))]
+         [base (or title (Session-name s))])
+    (truncate base 24)))
 
 (define (spawn-session! profile)
   (with-handler
@@ -266,6 +291,9 @@
              (ddt-toggle)
              (let ([action (pane-action event)])
                (cond
+                 [(equal? action 'new) (ddt-new)]
+                 [(equal? action 'next) (ddt-next)]
+                 [(equal? action 'prev) (ddt-prev)]
                  [(equal? action 'grow) (ddt-grow)]
                  [(equal? action 'shrink) (ddt-shrink)]
                  [else (forward-key! t event)])))]
@@ -305,6 +333,32 @@
   (cond
     [*shown?* (hide-pane!)]
     [else (show-profile! (active-profile))]))
+
+;;@doc
+;; Open another terminal (a new tab).
+(define (ddt-new)
+  (let ([s (spawn-session! (if *active* (Session-profile *active*) (active-profile)))])
+    (when s
+      (set! *active* s)
+      (show-pane!))))
+
+(define (cycle! step)
+  (if (null? *sessions*)
+      (ddt-toggle)
+      (let* ([n (length *sessions*)]
+             [i (or (index-of *active* *sessions*) 0)])
+        (set! *active* (list-ref *sessions* (modulo (+ i step n) n)))
+        (show-pane!))))
+
+;;@doc
+;; Switch to the next terminal tab.
+(define (ddt-next)
+  (cycle! 1))
+
+;;@doc
+;; Switch to the previous terminal tab.
+(define (ddt-prev)
+  (cycle! -1))
 
 ;;@doc
 ;; Make the terminal a third taller (up to the full screen).

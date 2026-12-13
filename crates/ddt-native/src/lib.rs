@@ -34,7 +34,8 @@ fn create_module() -> FFIModule {
         .register_fn("term-exit-code", Term::exit_code)
         .register_fn("term-cursor", Term::cursor)
         .register_fn("term-runs", Term::runs)
-        .register_fn("term-kill!", Term::kill);
+        .register_fn("term-kill!", Term::kill)
+        .register_fn("term-title", Term::title);
     module
 }
 
@@ -252,6 +253,11 @@ impl Term {
         let _ = self.0.lock().unwrap().killer.kill();
     }
 
+    /// The window title the program set (OSC 0/2), or #f.
+    fn title(&self) -> Option<String> {
+        self.0.lock().unwrap().parser.callbacks().title.clone()
+    }
+
     /// `#(row col visible?)`
     fn cursor(&self) -> Vec<FFIValue> {
         let s = self.0.lock().unwrap();
@@ -454,6 +460,17 @@ mod tests {
         wait_exit(&t);
         let screen = t.0.lock().unwrap().parser.screen().contents();
         assert!(screen.contains("1:hello"), "{screen}");
+    }
+
+    #[test]
+    fn window_title() {
+        let t = sh(
+            "printf '\\033]2;my-title\\007'; echo done",
+            5,
+            &[],
+        );
+        wait_exit(&t);
+        assert_eq!(t.title().as_deref(), Some("my-title"));
     }
 
     #[test]

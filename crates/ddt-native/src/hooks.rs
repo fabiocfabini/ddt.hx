@@ -1,10 +1,11 @@
 //! What the VT100 parser hands back besides the screen: answers to terminal
-//! queries (crossterm and other TUIs wait for them at start-up).
+//! queries (crossterm and other TUIs wait for them at start-up) and the window title.
 
 #[derive(Default)]
 pub struct Hooks {
     /// Bytes to write back to the program (query answers).
     pub replies: Vec<u8>,
+    pub title: Option<String>,
 }
 
 fn first(params: &[&[u16]]) -> u16 {
@@ -36,6 +37,11 @@ impl vt100::Callbacks for Hooks {
             _ => {}
         }
     }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        let t = String::from_utf8_lossy(title).trim().to_string();
+        self.title = (!t.is_empty()).then_some(t);
+    }
 }
 
 #[cfg(test)]
@@ -64,5 +70,13 @@ mod tests {
         let mut p = parser();
         p.process(b"plain text");
         assert!(p.callbacks().replies.is_empty());
+    }
+
+
+    #[test]
+    fn window_title() {
+        let mut p = parser();
+        p.process(b"\x1b]2;vim main.rs\x07");
+        assert_eq!(p.callbacks().title.as_deref(), Some("vim main.rs"));
     }
 }
