@@ -16,9 +16,11 @@
 ;;                                'scroll-up "S-pageup" 'scroll-down "S-pagedown"))
 
 (require "helix/misc.scm")
+(require "helix/editor.scm")
 (require "helix/static.scm")
 (require "helix/keymaps.scm")
 (require-builtin helix/components)
+(require-builtin helix/core/text as text.)
 
 (require "ddt/native.scm")
 (require "ddt/keyspec.scm")
@@ -31,6 +33,7 @@
          ddt-grow
          ddt-shrink
          ddt-close
+         ddt-send
          ddt-configure!)
 
 ;; ---------------------------------------------------------------------------
@@ -418,6 +421,25 @@
   (when *active*
     (term-kill! (Session-term *active*)))
   void)
+
+;; The primary selection, or the cursor's line when nothing is selected.
+(define (text-to-send)
+  (let ([sel (current-highlighted-text!)])
+    (if (> (string-length sel) 1)
+        sel
+        (let ([rope (editor->text (editor->doc-id (editor-focus)))])
+          (text.rope->string (text.rope->line rope (get-current-line-number)))))))
+
+;;@doc
+;; Send the selection (or the current line) to the terminal and run it.
+(define (ddt-send)
+  (let* ([text (text-to-send)]
+         [text (if (ends-with? text "\n") text (string-append text "\n"))])
+    (unless *shown?*
+      (show-profile! (if *active* (Session-profile *active*) (active-profile))))
+    (when *active*
+      (term-write! (Session-term *active*) text))
+    void))
 
 ;; ---------------------------------------------------------------------------
 ;; Start-up: delayed so init.scm's ddt-configure! has run first.

@@ -29,6 +29,7 @@ fn create_module() -> FFIModule {
         .register_fn("term-key!", Term::key)
         .register_fn("term-mouse!", Term::mouse)
         .register_fn("term-paste!", Term::paste)
+        .register_fn("term-write!", Term::write_text)
         .register_fn("term-resize!", Term::resize)
         .register_fn("term-take-dirty!", Term::take_dirty)
         .register_fn("term-exit-code", Term::exit_code)
@@ -240,6 +241,13 @@ impl Term {
             out.extend_from_slice(b"\x1b[201~");
         }
         s.send(&out)
+    }
+
+    /// `(term-write! t text)`: type `text` as is (newlines become Enter).
+    fn write_text(&self, text: String) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let bytes = text.replace("\r\n", "\r").replace('\n', "\r");
+        s.send(bytes.as_bytes())
     }
 
     fn resize(&self, rows: usize, cols: usize) {

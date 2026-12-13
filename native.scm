@@ -4,6 +4,7 @@
                           term-key!
                           term-mouse!
                           term-paste!
+                          term-write!
                           term-resize!
                           term-take-dirty!
                           term-exit-code
@@ -19,6 +20,7 @@
          term-key!
          term-mouse!
          term-paste!
+         term-write!
          term-resize!
          term-take-dirty!
          term-exit-code
