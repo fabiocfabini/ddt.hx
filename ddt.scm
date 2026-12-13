@@ -11,7 +11,8 @@
 ;;                   #:height 1           ; opening height, in thirds (1-3)
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
-;;                                'grow "A-k" 'shrink "A-j"))
+;;                                'grow "A-k" 'shrink "A-j"
+;;                                'scroll-up "S-pageup" 'scroll-down "S-pagedown"))
 
 (require "helix/misc.scm")
 (require "helix/static.scm")
@@ -51,7 +52,11 @@
         'grow
         "A-k"
         'shrink
-        "A-j"))
+        "A-j"
+        'scroll-up
+        "S-pageup"
+        'scroll-down
+        "S-pagedown"))
 
 ;; action symbol -> parsed key
 (define *pane-keys* '())
@@ -60,7 +65,7 @@
   (set! *pane-keys*
         (map (lambda (action)
                (cons action (parse-key (or (hash-try-get keys action) (hash-ref DEFAULT-KEYS action)))))
-             (list 'new 'next 'prev 'grow 'shrink))))
+             (list 'new 'next 'prev 'grow 'shrink 'scroll-up 'scroll-down))))
 
 (set-pane-keys! (hash))
 
@@ -235,7 +240,11 @@
          [w (area-width p)]
          [base (theme-scope-ref "ui.statusline")]
          [selected (theme-scope-ref "ui.statusline.select")]
-         [right (string-append (number->string *thirds*)
+         [scroll (if *active* (term-scroll-offset (Session-term *active*)) 0)]
+         [right (string-append (if (> scroll 0)
+                                   (string-append "[history -" (number->string scroll) "]  ")
+                                   "")
+                               (number->string *thirds*)
                                "/3  "
                                (or *key* "")
                                " hides ")])
@@ -273,6 +282,10 @@
       [(key-matches? (cdr (car ks)) event) (car (car ks))]
       [else (loop (cdr ks))])))
 
+(define (scroll-page! t up?)
+  (let ([n (max 1 (quotient (if *term-area* (area-height *term-area*) 10) 2))])
+    (term-scroll! t (if up? n (- 0 n)))))
+
 (define (handle-pane-event _state event)
   (when *active*
     (let ([t (Session-term *active*)])
@@ -285,6 +298,8 @@
               ;; A click on the editor hides the pane.
               (when (and kind (<= kind 2))
                 (hide-pane!))]
+             [(equal? kind 11) (wheel! t *term-area* event #t)]
+             [(equal? kind 10) (wheel! t *term-area* event #f)]
              [else (forward-mouse! t *term-area* event)]))]
         [(key-event? event)
          (if (and *key-spec* (key-matches? *key-spec* event))
@@ -296,6 +311,8 @@
                  [(equal? action 'prev) (ddt-prev)]
                  [(equal? action 'grow) (ddt-grow)]
                  [(equal? action 'shrink) (ddt-shrink)]
+                 [(equal? action 'scroll-up) (scroll-page! t #t)]
+                 [(equal? action 'scroll-down) (scroll-page! t #f)]
                  [else (forward-key! t event)])))]
         [else void])
       (set-Session-idle! *active* 0)))

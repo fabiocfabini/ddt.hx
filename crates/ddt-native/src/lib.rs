@@ -35,6 +35,9 @@ fn create_module() -> FFIModule {
         .register_fn("term-cursor", Term::cursor)
         .register_fn("term-runs", Term::runs)
         .register_fn("term-kill!", Term::kill)
+        .register_fn("term-scroll!", Term::scroll)
+        .register_fn("term-scroll-offset", Term::scroll_offset)
+        .register_fn("term-wheel-mode", Term::wheel_mode)
         .register_fn("term-title", Term::title);
     module
 }
@@ -55,8 +58,20 @@ impl State {
         if bytes.is_empty() {
             return false;
         }
+        // Typing snaps the view back to the live screen.
+        if self.parser.screen().scrollback() > 0 {
+            self.parser.screen_mut().set_scrollback(0);
+            self.dirty = true;
+        }
         self.writer.write_all(bytes).is_ok() && self.writer.flush().is_ok()
     }
+}
+
+/// Lines of history the parser holds. vt100 only exposes this through
+/// `set_scrollback`, which clamps: callers restore the offset afterwards.
+fn history_len(parser: &mut vt100::Parser<Hooks>) -> usize {
+    parser.screen_mut().set_scrollback(usize::MAX);
+    parser.screen().scrollback()
 }
 
 fn nz(n: usize) -> NonZeroU16 {
@@ -153,7 +168,15 @@ impl Term {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let mut s = st.lock().unwrap();
+                        // Keep the lines the user scrolled to in view while
+                        // output flows.
+                        let offset = s.parser.screen().scrollback();
+                        let before = if offset > 0 { history_len(&mut s.parser) } else { 0 };
                         s.parser.process(&buf[..n]);
+                        if offset > 0 {
+                            let added = history_len(&mut s.parser).saturating_sub(before);
+                            s.parser.screen_mut().set_scrollback(offset + added);
+                        }
                         let replies = std::mem::take(&mut s.parser.callbacks_mut().replies);
                         if !replies.is_empty() {
                             let _ = s.writer.write_all(&replies);
@@ -253,12 +276,43 @@ impl Term {
         let _ = self.0.lock().unwrap().killer.kill();
     }
 
+    /// `(term-scroll! t delta)`: move the view `delta` lines into history
+    /// (negative: back towards the live screen). Returns the new offset.
+    fn scroll(&self, delta: isize) -> isize {
+        let mut s = self.0.lock().unwrap();
+        let cur = s.parser.screen().scrollback() as isize;
+        let want = (cur + delta).max(0) as usize;
+        s.parser.screen_mut().set_scrollback(want);
+        s.dirty = true;
+        s.parser.screen().scrollback() as isize
+    }
+
+    /// Lines the view is scrolled back (0: the live screen).
+    fn scroll_offset(&self) -> isize {
+        self.0.lock().unwrap().parser.screen().scrollback() as isize
+    }
+
+    /// What the mouse wheel should do: "report" (the program wants mouse
+    /// events), "arrows" (a full-screen program without mouse support, like
+    /// `less`) or "history" (scroll back through the output).
+    fn wheel_mode(&self) -> String {
+        let s = self.0.lock().unwrap();
+        let screen = s.parser.screen();
+        if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+            "report".into()
+        } else if screen.alternate_screen() {
+            "arrows".into()
+        } else {
+            "history".into()
+        }
+    }
+
     /// The window title the program set (OSC 0/2), or #f.
     fn title(&self) -> Option<String> {
         self.0.lock().unwrap().parser.callbacks().title.clone()
     }
 
-    /// `#(row col visible?)`
+    /// `#(row col visible?)`. Hidden while scrolled back.
     fn cursor(&self) -> Vec<FFIValue> {
         let s = self.0.lock().unwrap();
         let screen = s.parser.screen();
@@ -266,7 +320,7 @@ impl Term {
         vec![
             FFIValue::IntV(r as isize),
             FFIValue::IntV(c as isize),
-            FFIValue::BoolV(!screen.hide_cursor()),
+            FFIValue::BoolV(!screen.hide_cursor() && screen.scrollback() == 0),
         ]
     }
 
@@ -460,6 +514,23 @@ mod tests {
         wait_exit(&t);
         let screen = t.0.lock().unwrap().parser.screen().contents();
         assert!(screen.contains("1:hello"), "{screen}");
+    }
+
+    #[test]
+    fn scrolls_back_through_history() {
+        let t = sh("i=1; while [ $i -le 30 ]; do echo line$i; i=$((i+1)); done", 5, &[]);
+        wait_exit(&t);
+        // The live screen holds the last lines only.
+        assert!(!t.0.lock().unwrap().parser.screen().contents().contains("line10\n"));
+        // Further back than one screen height (vt100 0.15 panicked here).
+        assert_eq!(t.scroll(20), 20);
+        let screen = t.0.lock().unwrap().parser.screen().contents();
+        assert!(screen.contains("line10"), "{screen}");
+        assert!(matches!(t.cursor()[2], FFIValue::BoolV(false)));
+        // Clamped at the oldest line, and back to the live screen.
+        assert!(t.scroll(1000) < 1000);
+        assert_eq!(t.scroll(-10_000), 0);
+        assert_eq!(t.scroll_offset(), 0);
     }
 
     #[test]

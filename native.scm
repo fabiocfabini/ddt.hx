@@ -10,6 +10,9 @@
                           term-cursor
                           term-runs
                           term-kill!
+                          term-scroll!
+                          term-scroll-offset
+                          term-wheel-mode
                           term-title))
 
 (provide term-spawn
@@ -22,4 +25,7 @@
          term-cursor
          term-runs
          term-kill!
+         term-scroll!
+         term-scroll-offset
+         term-wheel-mode
          term-title)

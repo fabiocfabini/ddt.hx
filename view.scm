@@ -9,6 +9,7 @@
          term-cursor-at
          forward-key!
          forward-mouse!
+         wheel!
          key-matches?
          mouse-in-rect?)
 
@@ -151,3 +152,17 @@
                    (- (event-mouse-row event) (area-y r))
                    (- (event-mouse-col event) (area-x r))
                    (or (key-event-modifier event) 0)))))
+
+;;@doc
+;; The mouse wheel: up? #t scrolls up. Reports it to a program that wants
+;; the mouse, sends arrow keys to a full-screen one that doesn't (less,
+;; man), and otherwise scrolls back through the history.
+(define (wheel! t r event up?)
+  (let ([mode (term-wheel-mode t)])
+    (cond
+      [(equal? mode "report") (forward-mouse! t r event)]
+      [(equal? mode "arrows")
+       (term-key! t (if up? "up" "down") "" 0)
+       (term-key! t (if up? "up" "down") "" 0)
+       (term-key! t (if up? "up" "down") "" 0)]
+      [else (term-scroll! t (if up? 3 -3))])))
