@@ -8,6 +8,7 @@
 ;;   (require "ddt/ddt.scm")
 ;; Optional configuration (these are the defaults):
 ;;   (ddt-configure! #:key "C-\\"         ; toggles the terminal, #f: no key
+;;                   #:position 'bottom   ; 'bottom | 'top
 ;;                   #:height 1           ; opening height, in thirds (1-3)
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
@@ -37,6 +38,7 @@
 
 (define *key* "C-\\")
 (define *key-spec* (parse-key *key*))
+(define *position* 'bottom)
 (define *start-height* 1)
 (define *shell* #f)
 ;; The pane's height in thirds of the screen (1-3).
@@ -74,11 +76,15 @@
 ;;@doc
 ;; Configure ddt (all keys optional). #:keys only needs the keys you change.
 (define (ddt-configure! #:key [key *key*]
+                        #:position [position *position*]
                         #:height [height *start-height*]
                         #:shell [shell *shell*]
                         #:keys [keys (hash)])
+  (unless (member position '(bottom top))
+    (error "ddt-configure!: #:position must be 'bottom or 'top" position))
   (set! *key* key)
   (set! *key-spec* (and key (parse-key key)))
+  (set! *position* position)
   (set! *start-height* (max 1 (min 3 height)))
   (set! *thirds* *start-height*)
   (set! *shell* shell)
@@ -228,14 +234,28 @@
          [ph (if (>= *thirds* 3)
                  h
                  (min h (max 3 (quotient (* h *thirds*) 3))))])
-    (area (area-x rect) (+ (area-y rect) (- h ph)) (area-width rect) ph)))
+    (area (area-x rect)
+          (if (equal? *position* 'top)
+              (area-y rect)
+              (+ (area-y rect) (- h ph)))
+          (area-width rect)
+          ph)))
 
-;; The terminal part of the pane: all but the title row at the top.
+;; The terminal part of the pane: all but the title row, which sits on the
+;; edge next to the editor.
 (define (term-area p)
-  (area (area-x p) (+ 1 (area-y p)) (area-width p) (max 1 (- (area-height p) 1))))
+  (area (area-x p)
+        (if (equal? *position* 'top) (area-y p) (+ 1 (area-y p)))
+        (area-width p)
+        (max 1 (- (area-height p) 1))))
+
+(define (title-row p)
+  (if (equal? *position* 'top)
+      (+ (area-y p) (- (area-height p) 1))
+      (area-y p)))
 
 (define (draw-title! buf p)
-  (let* ([y (area-y p)]
+  (let* ([y (title-row p)]
          [x0 (area-x p)]
          [w (area-width p)]
          [base (theme-scope-ref "ui.statusline")]
