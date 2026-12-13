@@ -14,6 +14,10 @@
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
 ;;                                'grow "A-k" 'shrink "A-j"
 ;;                                'scroll-up "S-pageup" 'scroll-down "S-pagedown"))
+;;
+;; Other plugins can add terminal profiles (ddt-register-profile!): the
+;; toggle key opens the terminal of the first active profile, e.g. a shell
+;; in a dev container while its editor is open.
 
 (require "helix/misc.scm")
 (require "helix/editor.scm")
@@ -34,7 +38,12 @@
          ddt-shrink
          ddt-close
          ddt-send
-         ddt-configure!)
+         ddt-configure!
+         ddt-register-profile!
+         ddt-toggle-profile!
+         ddt-set-delegate!
+         ddt-open-fullscreen!
+         ddt-request-host!)
 
 ;; ---------------------------------------------------------------------------
 ;; Configuration
@@ -142,7 +151,7 @@
       [else (loop (cdr l) (+ i 1))])))
 
 ;; ---------------------------------------------------------------------------
-;; Profiles: what a new terminal runs.
+;; Profiles: what a new terminal runs, and when.
 
 ;; name: string; label: tab label (#f: the program's name); argv: thunk ->
 ;; list of strings; active?: thunk; cwd: thunk -> directory or "".
@@ -158,9 +167,39 @@
            (lambda () #t)
            (lambda () (get-helix-cwd))))
 
-;; The kind of terminal to open now.
+;; Most recently registered first; the host profile is the fallback.
+(define *profiles* '())
+
+;;@doc
+;; Add a kind of terminal. While (active?) is true, the toggle key opens
+;; this profile's terminal instead of a host shell. argv is a thunk that
+;; returns the command (a list of strings) for a new terminal.
+(define (ddt-register-profile! name
+                               #:argv [argv #f]
+                               #:active? [active? (lambda () #t)]
+                               #:label [label name]
+                               #:cwd [cwd (lambda () "")])
+  (unless argv
+    (error "ddt-register-profile!: #:argv is required" name))
+  (set! *profiles*
+        (cons (Profile name label argv active? cwd)
+              (filter (lambda (p) (not (equal? (Profile-name p) name))) *profiles*))))
+
+(define (find-profile name)
+  (if (equal? name "host")
+      HOST
+      (let loop ([ps *profiles*])
+        (cond
+          [(null? ps) #f]
+          [(equal? (Profile-name (car ps)) name) (car ps)]
+          [else (loop (cdr ps))]))))
+
 (define (active-profile)
-  HOST)
+  (let loop ([ps *profiles*])
+    (cond
+      [(null? ps) HOST]
+      [((Profile-active? (car ps))) (car ps)]
+      [else (loop (cdr ps))])))
 
 ;; ---------------------------------------------------------------------------
 ;; Sessions: the terminals behind the pane's tabs. Hidden ones keep running.
@@ -175,9 +214,10 @@
 (define *term-area* #f)
 
 (define (session-label s)
-  (let* ([title (non-empty (term-title (Session-term s)))]
+  (let* ([p (Session-profile s)]
+         [title (non-empty (term-title (Session-term s)))]
          [base (or title (Session-name s))])
-    (truncate base 24)))
+    (truncate (if (eq? p HOST) base (string-append "◆ " base)) 24)))
 
 (define (spawn-session! profile)
   (with-handler
@@ -225,6 +265,8 @@
      (let ([copied (term-take-clipboard! t)])
        (when copied
          (set-register! #\+ (list copied))))
+     ;; Host requests from a program in the pane aren't for us: drop them.
+     (term-take-request! t)
      (enqueue-thread-local-callback-with-delay
       (cond
         [(not (and *shown?* (eq? s *active*))) 250]
@@ -370,12 +412,30 @@
 ;; ---------------------------------------------------------------------------
 ;; Commands
 
+(define *delegate* #f)
+
+;;@doc
+;; Hand the toggle to `thunk` instead (#f: back to ddt), e.g. to ask the
+;; editor this one runs inside for its terminal.
+(define (ddt-set-delegate! thunk)
+  (set! *delegate* thunk))
+
 ;;@doc
 ;; Show or hide the terminal.
 (define (ddt-toggle)
   (cond
+    [*delegate* (*delegate*)]
     [*shown?* (hide-pane!)]
     [else (show-profile! (active-profile))]))
+
+;;@doc
+;; Show or hide the terminal of profile `name` (see ddt-register-profile!).
+(define (ddt-toggle-profile! name)
+  (let ([p (find-profile name)])
+    (cond
+      [(not p) (set-error! (string-append "ddt: no terminal profile " name))]
+      [(and *shown?* *active* (eq? (Session-profile *active*) p)) (hide-pane!)]
+      [else (show-profile! p)])))
 
 ;;@doc
 ;; Open another terminal (a new tab).
@@ -443,6 +503,69 @@
     (when *active*
       (term-write! (Session-term *active*) text))
     void))
+
+;; ---------------------------------------------------------------------------
+;; Full screen: a program drawn over the whole editor until it exits (dev.hx
+;; runs the container's editor this way). The toggle key still reaches ddt.
+
+(struct FullView (term on-exit on-request idle rect) #:mutable)
+
+(define (render-full state rect buf)
+  (set-FullView-rect! state rect)
+  (draw-term! (FullView-term state) rect buf))
+
+(define (cursor-full state rect)
+  (term-cursor-at (FullView-term state) rect))
+
+(define (handle-full-event state event)
+  (define t (FullView-term state))
+  (define r (FullView-rect state))
+  (cond
+    [(paste-event? event) (term-paste! t (paste-event-string event))]
+    [(mouse-event? event)
+     (let ([kind (event-mouse-kind event)])
+       (cond
+         [(equal? kind 11) (wheel! t r event #t)]
+         [(equal? kind 10) (wheel! t r event #f)]
+         [else (forward-mouse! t r event)]))]
+    [(key-event? event)
+     (if (and *key-spec* (key-matches? *key-spec* event))
+         (ddt-toggle)
+         (forward-key! t event))]
+    [else void])
+  (set-FullView-idle! state 0)
+  event-result/consume)
+
+(define (poll-full! state)
+  (define t (FullView-term state))
+  (define code (term-exit-code t))
+  (cond
+    [code
+     (pop-last-component-by-name! "ddt-fullscreen")
+     ((FullView-on-exit state) code)]
+    [else
+     (if (term-take-dirty! t)
+         (set-FullView-idle! state 0)
+         (set-FullView-idle! state (+ 1 (FullView-idle state))))
+     (let ([copied (term-take-clipboard! t)])
+       (when copied
+         (set-register! #\+ (list copied))))
+     (let ([req (term-take-request! t)])
+       (when req
+         ((FullView-on-request state) req)))
+     (enqueue-thread-local-callback-with-delay (if (< (FullView-idle state) 30) 16 100)
+                                               (lambda () (poll-full! state)))]))
+
+;;@doc
+;; Run argv full screen over the editor. on-exit gets the exit code;
+;; on-request gets the names the program asks for with ddt-request-host!.
+(define (ddt-open-fullscreen! argv on-exit #:on-request [on-request (lambda (_name) void)] #:cwd [cwd ""])
+  (define state (FullView (term-spawn argv 24 80 cwd '()) on-exit on-request 0 #f))
+  (push-component! (new-component! "ddt-fullscreen"
+                                    state
+                                    render-full
+                                    (hash "handle_event" handle-full-event "cursor" cursor-full)))
+  (poll-full! state))
 
 ;; ---------------------------------------------------------------------------
 ;; Start-up: delayed so init.scm's ddt-configure! has run first.

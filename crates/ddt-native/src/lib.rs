@@ -40,8 +40,24 @@ fn create_module() -> FFIModule {
         .register_fn("term-scroll-offset", Term::scroll_offset)
         .register_fn("term-wheel-mode", Term::wheel_mode)
         .register_fn("term-title", Term::title)
-        .register_fn("term-take-clipboard!", Term::take_clipboard);
+        .register_fn("term-take-request!", Term::take_request)
+        .register_fn("term-take-clipboard!", Term::take_clipboard)
+        .register_fn("ddt-request-host!", host_request);
     module
+}
+
+/// `(ddt-request-host! name)`: ask the editor drawing this terminal (a host
+/// Helix running ddt) for `name`, e.g. "shell". Writes a private OSC to the
+/// controlling terminal; other terminals ignore it.
+fn host_request(name: String) -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/tty")
+        .and_then(|mut tty| {
+            tty.write_all(&hooks::request_bytes(&name))?;
+            tty.flush()
+        })
+        .is_ok()
 }
 
 struct State {
@@ -321,6 +337,13 @@ impl Term {
         self.0.lock().unwrap().parser.callbacks().title.clone()
     }
 
+    /// `(term-take-request! t)`: the oldest pending host request, or #f.
+    fn take_request(&self) -> Option<String> {
+        let mut s = self.0.lock().unwrap();
+        let reqs = &mut s.parser.callbacks_mut().requests;
+        (!reqs.is_empty()).then(|| reqs.remove(0))
+    }
+
     /// `(term-take-clipboard! t)`: text the program copied (OSC 52), or #f.
     fn take_clipboard(&self) -> Option<String> {
         self.0.lock().unwrap().parser.callbacks_mut().clipboard.take()
@@ -548,14 +571,16 @@ mod tests {
     }
 
     #[test]
-    fn window_title() {
+    fn title_and_host_requests() {
         let t = sh(
-            "printf '\\033]2;my-title\\007'; echo done",
+            "printf '\\033]2;my-title\\007\\033]5379;ddt;shell\\007'; echo done",
             5,
             &[],
         );
         wait_exit(&t);
         assert_eq!(t.title().as_deref(), Some("my-title"));
+        assert_eq!(t.take_request().as_deref(), Some("shell"));
+        assert_eq!(t.take_request(), None);
     }
 
     #[test]

@@ -15,7 +15,9 @@
                           term-scroll-offset
                           term-wheel-mode
                           term-title
-                          term-take-clipboard!))
+                          term-take-request!
+                          term-take-clipboard!
+                          ddt-request-host!))
 
 (provide term-spawn
          term-key!
@@ -32,4 +34,6 @@
          term-scroll-offset
          term-wheel-mode
          term-title
-         term-take-clipboard!)
+         term-take-request!
+         term-take-clipboard!
+         ddt-request-host!)
