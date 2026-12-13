@@ -39,7 +39,8 @@ fn create_module() -> FFIModule {
         .register_fn("term-scroll!", Term::scroll)
         .register_fn("term-scroll-offset", Term::scroll_offset)
         .register_fn("term-wheel-mode", Term::wheel_mode)
-        .register_fn("term-title", Term::title);
+        .register_fn("term-title", Term::title)
+        .register_fn("term-take-clipboard!", Term::take_clipboard);
     module
 }
 
@@ -318,6 +319,11 @@ impl Term {
     /// The window title the program set (OSC 0/2), or #f.
     fn title(&self) -> Option<String> {
         self.0.lock().unwrap().parser.callbacks().title.clone()
+    }
+
+    /// `(term-take-clipboard! t)`: text the program copied (OSC 52), or #f.
+    fn take_clipboard(&self) -> Option<String> {
+        self.0.lock().unwrap().parser.callbacks_mut().clipboard.take()
     }
 
     /// `#(row col visible?)`. Hidden while scrolled back.

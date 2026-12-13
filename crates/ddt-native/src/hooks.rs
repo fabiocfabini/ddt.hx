@@ -1,11 +1,15 @@
 //! What the VT100 parser hands back besides the screen: answers to terminal
-//! queries (crossterm and other TUIs wait for them at start-up) and the window title.
+//! queries (crossterm and other TUIs wait for them at start-up), the window title and OSC 52 copies.
+
+use base64::Engine;
 
 #[derive(Default)]
 pub struct Hooks {
     /// Bytes to write back to the program (query answers).
     pub replies: Vec<u8>,
     pub title: Option<String>,
+    /// The last text copied with OSC 52 and not yet taken.
+    pub clipboard: Option<String>,
 }
 
 fn first(params: &[&[u16]]) -> u16 {
@@ -42,6 +46,12 @@ impl vt100::Callbacks for Hooks {
         let t = String::from_utf8_lossy(title).trim().to_string();
         self.title = (!t.is_empty()).then_some(t);
     }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+            self.clipboard = Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -74,9 +84,10 @@ mod tests {
 
 
     #[test]
-    fn window_title() {
+    fn title_and_clipboard() {
         let mut p = parser();
-        p.process(b"\x1b]2;vim main.rs\x07");
+        p.process(b"\x1b]2;vim main.rs\x07\x1b]52;c;aGVsbG8=\x07");
         assert_eq!(p.callbacks().title.as_deref(), Some("vim main.rs"));
+        assert_eq!(p.callbacks().clipboard.as_deref(), Some("hello"));
     }
 }

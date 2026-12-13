@@ -14,7 +14,8 @@
                           term-scroll!
                           term-scroll-offset
                           term-wheel-mode
-                          term-title))
+                          term-title
+                          term-take-clipboard!))
 
 (provide term-spawn
          term-key!
@@ -30,4 +31,5 @@
          term-scroll!
          term-scroll-offset
          term-wheel-mode
-         term-title)
+         term-title
+         term-take-clipboard!)

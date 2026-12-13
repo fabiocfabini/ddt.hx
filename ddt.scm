@@ -222,6 +222,9 @@
      (if (term-take-dirty! t)
          (set-Session-idle! s 0)
          (set-Session-idle! s (+ 1 (Session-idle s))))
+     (let ([copied (term-take-clipboard! t)])
+       (when copied
+         (set-register! #\+ (list copied))))
      (enqueue-thread-local-callback-with-delay
       (cond
         [(not (and *shown?* (eq? s *active*))) 250]
