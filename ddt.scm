@@ -352,31 +352,45 @@
       (+ (area-y p) (- (area-height p) 1))
       (area-y p)))
 
+;; The title row is a rule in the colour of Helix's split borders, with the
+;; tabs set into it: the editor's statusline stays the only bar on screen.
+;; While the terminal has the focus, its tab is highlighted.
 (define (draw-title! buf p)
   (let* ([y (title-row p)]
          [x0 (area-x p)]
          [w (area-width p)]
-         [base (theme-scope-ref (if *focused?* "ui.statusline" "ui.statusline.inactive"))]
+         [rule (theme-scope-ref "ui.window")]
+         [muted (theme-scope-ref "ui.text.inactive")]
+         [text (theme-scope-ref "ui.text")]
          [selected (theme-scope-ref "ui.statusline.select")]
          [scroll (if *active* (term-scroll-offset (Session-term *active*)) 0)]
-         [right (string-append (if (> scroll 0)
-                                   (string-append "[history -" (number->string scroll) "]  ")
+         [right (string-append " "
+                               (if (> scroll 0)
+                                   (string-append "history -" (number->string scroll) " · ")
                                    "")
                                (number->string *thirds*)
-                               "/3  "
+                               "/3 · "
                                (hash-ref *key-strings* 'focus)
-                               (if *focused?* " editor " " terminal "))])
-    (frame-set-string! buf x0 y (make-string w #\space) base)
+                               (if *focused?* " editor " " terminal "))]
+         [right-x (max x0 (- (+ x0 w) (string-length right) 2))])
+    (frame-set-string! buf x0 y (make-string w #\─) rule)
     (let loop ([ss *sessions*]
                [i 1]
-               [x (+ x0 1)])
+               [x (+ x0 2)])
       (unless (null? ss)
         (let* ([s (car ss)]
                [label (string-append " " (number->string i) " " (session-label s) " ")])
-          (when (< (+ x (string-length label)) (- (+ x0 w) (string-length right)))
-            (frame-set-string! buf x y label (if (eq? s *active*) selected base))
+          (when (< (+ x (string-length label)) (- right-x 1))
+            (frame-set-string! buf
+                               x
+                               y
+                               label
+                               (cond
+                                 [(not (eq? s *active*)) muted]
+                                 [*focused?* selected]
+                                 [else text]))
             (loop (cdr ss) (+ i 1) (+ x (string-length label) 1))))))
-    (frame-set-string! buf (max x0 (- (+ x0 w) (string-length right))) y right base)))
+    (frame-set-string! buf right-x y right muted)))
 
 (define (render-pane _state rect buf)
   (set-clip! (if (menu-open?) 0 (editor-clip rect)))
