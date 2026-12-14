@@ -11,7 +11,7 @@ ddt.hx requires [Helix's Steel fork](https://github.com/mattwparas/helix), by `m
 ### Installation
 
 ```sh
-forge pkg install --git https://github.com/flpereir/ddt.hx.git
+forge pkg install --git https://github.com/fabiocfabini/ddt.hx.git
 ```
 
 ### Registration
@@ -89,7 +89,7 @@ editor yourself:
 
 ## Plugin API
 
-Other plugins can run their own programs in ddt. [dev.hx](https://github.com/flpereir/dev.hx)
+Other plugins can run their own programs in ddt. [dev.hx](https://github.com/fabiocfabini/dev.hx)
 uses this to run a dev container's editor and shell.
 
 * `(ddt-register-profile! name #:argv thunk #:active? thunk #:label str)` adds a kind of
