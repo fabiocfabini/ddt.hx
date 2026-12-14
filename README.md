@@ -105,6 +105,9 @@ uses this to run a dev container's editor and shell.
 **Limitations:**
 * The terminal is an xterm-256color emulator: strikethrough, curly underlines and images aren't
   drawn.
+* Helix draws its key menus under plugins, and doesn't tell them when one is open. While the
+  editor has the focus, the terminal steps aside for the menus of Helix's default keys (`Space`, `g`,
+  `z`, `Z`, `m`, `[`, `]`, `Ctrl+w`). A menu under a key you added yourself stays covered.
 * Tested on Linux x86_64.
 
 ## Dependencies

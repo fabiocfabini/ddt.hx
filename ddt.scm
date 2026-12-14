@@ -358,7 +358,7 @@
     (frame-set-string! buf (max x0 (- (+ x0 w) (string-length right))) y right base)))
 
 (define (render-pane _state rect buf)
-  (when *active*
+  (when (and *active* (not (menu-open?)))
     (let* ([p (pane-area rect)]
            [r (term-area p)])
       (set! *pane-area* p)
@@ -438,8 +438,64 @@
      event-result/consume]
     [else event-result/consume]))
 
+;; Helix draws its key menus (Space, g, ...) under every plugin's components,
+;; so an unfocused pane would cover them. Nothing tells a plugin a menu is
+;; open: the pane watches the keys that open Helix's default menus and steps
+;; aside until a command runs, a character is typed or Esc closes the menu.
+;; Z's menu stays open across commands, until Esc.
+(define MENU-KEYS (map parse-key '("space" "g" "z" "m" "[" "]" "C-w")))
+(define STICKY-MENU-KEYS (map parse-key '("Z")))
+(define ESC (parse-key "esc"))
+(define *menu-open?* #f)
+(define *sticky-menu?* #f)
+;; Commands that read the next keys themselves (f x, r x, mi w, ...): those
+;; keys are characters, not menus.
+(define READS-KEYS
+  (hash "find_next_char" 1 "find_till_char" 1 "find_prev_char" 1 "till_prev_char" 1
+        "extend_next_char" 1 "extend_till_char" 1 "extend_prev_char" 1 "extend_till_prev_char" 1
+        "replace" 1 "select_register" 1 "insert_register" 1
+        "select_textobject_around" 1 "select_textobject_inner" 1
+        "surround_add" 1 "surround_delete" 1 "surround_replace" 2 "copy_between_registers" 2))
+;; Of those, the ones that show a menu of their own while they wait.
+(define SHOWS-MENU '("select_textobject_around" "select_textobject_inner" "select_register" "insert_register"))
+(define *keys-to-skip* 0)
+
+(define (close-menu!)
+  (set! *keys-to-skip* 0)
+  (set! *menu-open?* #f)
+  (set! *sticky-menu?* #f))
+
+(define (any-key-matches? specs event)
+  (and (not (null? specs))
+       (or (key-matches? (car specs) event) (any-key-matches? (cdr specs) event))))
+
+(define (watch-editor-key! event)
+  (cond
+    [(> *keys-to-skip* 0)
+     (set! *keys-to-skip* (- *keys-to-skip* 1))
+     (when (= *keys-to-skip* 0)
+       (set! *menu-open?* #f))]
+    [(key-matches? ESC event) (close-menu!)]
+    [(or *menu-open?* *sticky-menu?*) void]
+    [(any-key-matches? MENU-KEYS event) (set! *menu-open?* #t)]
+    [(any-key-matches? STICKY-MENU-KEYS event) (set! *sticky-menu?* #t)]
+    [else void]))
+
+(define (menu-open?)
+  (and (not *focused?*) (or *menu-open?* *sticky-menu?*)))
+
+(register-hook 'post-command
+               (lambda (name)
+                 (set! *keys-to-skip* (or (hash-try-get READS-KEYS name) 0))
+                 (set! *menu-open?* (and (member name SHOWS-MENU) #t))))
+(register-hook 'post-insert-char (lambda (_char) (set! *menu-open?* #f)))
+
 ;; Unfocused, the pane keeps only the mouse over it: a click there focuses it.
 (define (handle-unfocused-event t event)
+  (when (key-event? event)
+    (watch-editor-key! event))
+  (when (mouse-event? event)
+    (close-menu!))
   (if (and (mouse-event? event) (mouse-in-rect? event *pane-area*))
       (let ([kind (event-mouse-kind event)])
         (cond
@@ -465,6 +521,7 @@
   (when *shown?*
     (set! *shown?* #f)
     (set! *focused?* #f)
+    (close-menu!)
     (pop-last-component-by-name! "ddt-pane")))
 
 ;; Show `profile`'s terminal: the current one if it is of that profile, else
@@ -510,6 +567,7 @@
 ;; Move the focus between the terminal and the editor; the terminal stays
 ;; up. Opens the terminal when it is hidden.
 (define (ddt-focus)
+  (close-menu!)
   (if *shown?*
       (set! *focused?* (not *focused?*))
       (open-pane!))
