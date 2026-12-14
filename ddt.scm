@@ -1,22 +1,23 @@
 ;; ddt: a drop-down terminal for Helix.
 ;;
-;; C-\ (configurable) drops a terminal running your shell over the editor;
-;; the same key hides it again, and the shell keeps running. The pane opens
-;; a third of the screen tall and grows or shrinks in thirds.
+;; A-k drops a terminal running your shell over the editor, a third of the
+;; screen tall; A-k again grows it a third at a time, A-j shrinks it, and
+;; from a third hides it (the shell keeps running). A-\ moves the focus
+;; between the terminal and the editor while the terminal stays up.
 ;;
 ;; Load from init.scm:
 ;;   (require "ddt/ddt.scm")
 ;; Optional configuration (these are the defaults):
-;;   (ddt-configure! #:key "C-\\"         ; toggles the terminal, #f: no key
+;;   (ddt-configure! #:key #f             ; a key that shows/hides it, e.g. "C-\\"
 ;;                   #:position 'bottom   ; 'bottom | 'top
 ;;                   #:height 1           ; opening height, in thirds (1-3)
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
-;;                                'grow "A-k" 'shrink "A-j"
+;;                                'grow "A-k" 'shrink "A-j" 'focus "A-\\"
 ;;                                'scroll-up "S-pageup" 'scroll-down "S-pagedown"))
 ;;
-;; Other plugins can add terminal profiles (ddt-register-profile!): the
-;; toggle key opens the terminal of the first active profile, e.g. a shell
+;; Other plugins can add terminal profiles (ddt-register-profile!): A-k
+;; opens the terminal of the first active profile, e.g. a shell
 ;; in a dev container while its editor is open.
 
 (require "helix/misc.scm")
@@ -31,6 +32,7 @@
 (require "ddt/view.scm")
 
 (provide ddt-toggle
+         ddt-focus
          ddt-new
          ddt-next
          ddt-prev
@@ -48,8 +50,8 @@
 ;; ---------------------------------------------------------------------------
 ;; Configuration
 
-(define *key* "C-\\")
-(define *key-spec* (parse-key *key*))
+(define *key* #f)
+(define *key-spec* #f)
 (define *position* 'bottom)
 (define *start-height* 1)
 (define *shell* #f)
@@ -67,19 +69,30 @@
         "A-k"
         'shrink
         "A-j"
+        'focus
+        "A-\\"
         'scroll-up
         "S-pageup"
         'scroll-down
         "S-pagedown"))
 
-;; action symbol -> parsed key
+;; action symbol -> key string, and action symbol -> parsed key
+(define *key-strings* (hash))
 (define *pane-keys* '())
 
+;; The keys that also work outside the pane: Helix binds them in the editor,
+;; and the full-screen view catches them.
+(define GLOBAL-ACTIONS '(grow shrink focus))
+
 (define (set-pane-keys! keys)
+  (set! *key-strings*
+        (foldl (lambda (action h)
+                 (hash-insert h action (or (hash-try-get keys action) (hash-ref DEFAULT-KEYS action))))
+               (hash)
+               (list 'new 'next 'prev 'grow 'shrink 'focus 'scroll-up 'scroll-down)))
   (set! *pane-keys*
-        (map (lambda (action)
-               (cons action (parse-key (or (hash-try-get keys action) (hash-ref DEFAULT-KEYS action)))))
-             (list 'new 'next 'prev 'grow 'shrink 'scroll-up 'scroll-down))))
+        (map (lambda (action) (cons action (parse-key (hash-ref *key-strings* action))))
+             (list 'new 'next 'prev 'grow 'shrink 'focus 'scroll-up 'scroll-down))))
 
 (set-pane-keys! (hash))
 
@@ -101,14 +114,21 @@
   (set! *thirds* *start-height*)
   (set! *shell* shell)
   (set-pane-keys! keys)
-  ;; Called after start-up: bind the new key now.
+  ;; Called after start-up: bind the new keys now.
   (when *started?*
-    (bind-toggle-key!)))
+    (bind-keys!)))
 
-(define (bind-toggle-key!)
-  (when *key*
-    (let ([binding (foldl (lambda (k h) (hash-insert h k ":ddt-toggle")) (hash) (helix-key-strings *key*))])
-      (add-global-keybinding (hash "normal" binding "insert" binding "select" binding)))))
+(define (bind-keys!)
+  (let* ([pairs (append (if *key* (list (cons *key* ":ddt-toggle")) '())
+                        (map (lambda (action)
+                               (cons (hash-ref *key-strings* action)
+                                     (string-append ":ddt-" (symbol->string action))))
+                             GLOBAL-ACTIONS))]
+         [binding (foldl (lambda (pr h)
+                           (foldl (lambda (k h2) (hash-insert h2 k (cdr pr))) h (helix-key-strings (car pr))))
+                         (hash)
+                         pairs)])
+    (add-global-keybinding (hash "normal" binding "insert" binding "select" binding))))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -171,7 +191,7 @@
 (define *profiles* '())
 
 ;;@doc
-;; Add a kind of terminal. While (active?) is true, the toggle key opens
+;; Add a kind of terminal. While (active?) is true, A-k opens
 ;; this profile's terminal instead of a host shell. argv is a thunk that
 ;; returns the command (a list of strings) for a new terminal.
 (define (ddt-register-profile! name
@@ -209,6 +229,9 @@
 (define *sessions* '())
 (define *active* #f)
 (define *shown?* #f)
+;; Whether the pane takes the keys. Unfocused, it stays on screen and passes
+;; keys and clicks outside it on to the editor.
+(define *focused?* #f)
 ;; Where the terminal was last drawn (for the mouse and the cursor).
 (define *pane-area* #f)
 (define *term-area* #f)
@@ -306,7 +329,7 @@
   (let* ([y (title-row p)]
          [x0 (area-x p)]
          [w (area-width p)]
-         [base (theme-scope-ref "ui.statusline")]
+         [base (theme-scope-ref (if *focused?* "ui.statusline" "ui.statusline.inactive"))]
          [selected (theme-scope-ref "ui.statusline.select")]
          [scroll (if *active* (term-scroll-offset (Session-term *active*)) 0)]
          [right (string-append (if (> scroll 0)
@@ -314,8 +337,8 @@
                                    "")
                                (number->string *thirds*)
                                "/3  "
-                               (or *key* "")
-                               " hides ")])
+                               (hash-ref *key-strings* 'focus)
+                               (if *focused?* " editor " " terminal "))])
     (frame-set-string! buf x0 y (make-string w #\space) base)
     (let loop ([ss *sessions*]
                [i 1]
@@ -339,7 +362,7 @@
       (draw-term! (Session-term *active*) r buf))))
 
 (define (cursor-pane _state _rect)
-  (if (and *active* *term-area*)
+  (if (and *active* *term-area* *focused?*)
       (term-cursor-at (Session-term *active*) *term-area*)
       #f))
 
@@ -350,41 +373,79 @@
       [(key-matches? (cdr (car ks)) event) (car (car ks))]
       [else (loop (cdr ks))])))
 
+;; The command for a key that works everywhere (A-k, A-j, A-\, the toggle
+;; key), or #f.
+(define (global-command event)
+  (if (and *key-spec* (key-matches? *key-spec* event))
+      ddt-toggle
+      (let ([action (pane-action event)])
+        (cond
+          [(equal? action 'grow) ddt-grow]
+          [(equal? action 'shrink) ddt-shrink]
+          [(equal? action 'focus) ddt-focus]
+          [else #f]))))
+
 (define (scroll-page! t up?)
   (let ([n (max 1 (quotient (if *term-area* (area-height *term-area*) 10) 2))])
     (term-scroll! t (if up? n (- 0 n)))))
 
 (define (handle-pane-event _state event)
-  (when *active*
-    (let ([t (Session-term *active*)])
-      (cond
-        [(paste-event? event) (term-paste! t (paste-event-string event))]
-        [(mouse-event? event)
-         (let ([kind (event-mouse-kind event)])
-           (cond
-             [(not (mouse-in-rect? event *pane-area*))
-              ;; A click on the editor hides the pane.
-              (when (and kind (<= kind 2))
-                (hide-pane!))]
-             [(equal? kind 11) (wheel! t *term-area* event #t)]
-             [(equal? kind 10) (wheel! t *term-area* event #f)]
-             [else (forward-mouse! t *term-area* event)]))]
-        [(key-event? event)
-         (if (and *key-spec* (key-matches? *key-spec* event))
-             (ddt-toggle)
-             (let ([action (pane-action event)])
-               (cond
-                 [(equal? action 'new) (ddt-new)]
-                 [(equal? action 'next) (ddt-next)]
-                 [(equal? action 'prev) (ddt-prev)]
-                 [(equal? action 'grow) (ddt-grow)]
-                 [(equal? action 'shrink) (ddt-shrink)]
-                 [(equal? action 'scroll-up) (scroll-page! t #t)]
-                 [(equal? action 'scroll-down) (scroll-page! t #f)]
-                 [else (forward-key! t event)])))]
-        [else void])
-      (set-Session-idle! *active* 0)))
-  event-result/consume)
+  (cond
+    [(not *active*) event-result/ignore]
+    [*focused?* (handle-focused-event (Session-term *active*) event)]
+    [else (handle-unfocused-event (Session-term *active*) event)]))
+
+(define (handle-focused-event t event)
+  (set-Session-idle! *active* 0)
+  (cond
+    [(paste-event? event)
+     (term-paste! t (paste-event-string event))
+     event-result/consume]
+    [(mouse-event? event)
+     (let ([kind (event-mouse-kind event)])
+       (cond
+         [(not (mouse-in-rect? event *pane-area*))
+          ;; A click on the editor gives it the focus, and the click.
+          (if (and kind (<= kind 2))
+              (begin
+                (set! *focused?* #f)
+                event-result/ignore)
+              event-result/consume)]
+         [else
+          (cond
+            [(equal? kind 11) (wheel! t *term-area* event #t)]
+            [(equal? kind 10) (wheel! t *term-area* event #f)]
+            [else (forward-mouse! t *term-area* event)])
+          event-result/consume]))]
+    [(key-event? event)
+     (let ([cmd (global-command event)])
+       (if cmd
+           (cmd)
+           (let ([action (pane-action event)])
+             (cond
+               [(equal? action 'new) (ddt-new)]
+               [(equal? action 'next) (ddt-next)]
+               [(equal? action 'prev) (ddt-prev)]
+               [(equal? action 'scroll-up) (scroll-page! t #t)]
+               [(equal? action 'scroll-down) (scroll-page! t #f)]
+               [else (forward-key! t event)]))))
+     event-result/consume]
+    [else event-result/consume]))
+
+;; Unfocused, the pane keeps only the mouse over it: a click there focuses it.
+(define (handle-unfocused-event t event)
+  (if (and (mouse-event? event) (mouse-in-rect? event *pane-area*))
+      (let ([kind (event-mouse-kind event)])
+        (cond
+          [(equal? kind 11) (wheel! t *term-area* event #t)]
+          [(equal? kind 10) (wheel! t *term-area* event #f)]
+          [(and kind (<= kind 2))
+           (set! *focused?* #t)
+           (when (mouse-in-rect? event *term-area*)
+             (forward-mouse! t *term-area* event))]
+          [else void])
+        event-result/consume)
+      event-result/ignore))
 
 (define (show-pane!)
   (unless *shown?*
@@ -397,16 +458,19 @@
 (define (hide-pane!)
   (when *shown?*
     (set! *shown?* #f)
+    (set! *focused?* #f)
     (pop-last-component-by-name! "ddt-pane")))
 
 ;; Show `profile`'s terminal: the current one if it is of that profile, else
-;; its most recent, else a new one.
-(define (show-profile! profile)
+;; its most recent, else a new one. focus?: give it the keys.
+(define (show-profile! profile focus?)
   (let ([s (or (and *active* (eq? (Session-profile *active*) profile) *active*)
                (last-of-profile profile)
                (spawn-session! profile))])
     (when s
       (set! *active* s)
+      (when focus?
+        (set! *focused?* #t))
       (show-pane!))))
 
 ;; ---------------------------------------------------------------------------
@@ -415,8 +479,8 @@
 (define *delegate* #f)
 
 ;;@doc
-;; Hand the toggle to `thunk` instead (#f: back to ddt), e.g. to ask the
-;; editor this one runs inside for its terminal.
+;; Hand the opening of the terminal to `thunk` instead (#f: back to ddt),
+;; e.g. to ask the editor this one runs inside for its terminal.
 (define (ddt-set-delegate! thunk)
   (set! *delegate* thunk))
 
@@ -426,7 +490,24 @@
   (cond
     [*delegate* (*delegate*)]
     [*shown?* (hide-pane!)]
-    [else (show-profile! (active-profile))]))
+    [else (show-profile! (active-profile) #t)]))
+
+;; Open the terminal at its opening height, focused.
+(define (open-pane!)
+  (if *delegate*
+      (*delegate*)
+      (begin
+        (set! *thirds* *start-height*)
+        (show-profile! (active-profile) #t))))
+
+;;@doc
+;; Move the focus between the terminal and the editor; the terminal stays
+;; up. Opens the terminal when it is hidden.
+(define (ddt-focus)
+  (if *shown?*
+      (set! *focused?* (not *focused?*))
+      (open-pane!))
+  void)
 
 ;;@doc
 ;; Show or hide the terminal of profile `name` (see ddt-register-profile!).
@@ -435,7 +516,7 @@
     (cond
       [(not p) (set-error! (string-append "ddt: no terminal profile " name))]
       [(and *shown?* *active* (eq? (Session-profile *active*) p)) (hide-pane!)]
-      [else (show-profile! p)])))
+      [else (show-profile! p #t)])))
 
 ;;@doc
 ;; Open another terminal (a new tab).
@@ -443,6 +524,7 @@
   (let ([s (spawn-session! (if *active* (Session-profile *active*) (active-profile)))])
     (when s
       (set! *active* s)
+      (set! *focused?* #t)
       (show-pane!))))
 
 (define (cycle! step)
@@ -464,11 +546,12 @@
   (cycle! -1))
 
 ;;@doc
-;; Make the terminal a third taller (up to the full screen).
+;; Open the terminal, or make it a third taller (up to the full screen).
 (define (ddt-grow)
   (if *shown?*
       (set! *thirds* (min 3 (+ *thirds* 1)))
-      (ddt-toggle)))
+      (open-pane!))
+  void)
 
 ;;@doc
 ;; Make the terminal a third shorter; from a third, hide it.
@@ -476,7 +559,8 @@
   (cond
     [(not *shown?*) void]
     [(<= *thirds* 1) (hide-pane!)]
-    [else (set! *thirds* (- *thirds* 1))]))
+    [else (set! *thirds* (- *thirds* 1))])
+  void)
 
 ;;@doc
 ;; End the current terminal.
@@ -494,19 +578,20 @@
           (text.rope->string (text.rope->line rope (get-current-line-number)))))))
 
 ;;@doc
-;; Send the selection (or the current line) to the terminal and run it.
+;; Send the selection (or the current line) to the terminal and run it. The
+;; focus stays where it is.
 (define (ddt-send)
   (let* ([text (text-to-send)]
          [text (if (ends-with? text "\n") text (string-append text "\n"))])
     (unless *shown?*
-      (show-profile! (if *active* (Session-profile *active*) (active-profile))))
+      (show-profile! (if *active* (Session-profile *active*) (active-profile)) #f))
     (when *active*
       (term-write! (Session-term *active*) text))
     void))
 
 ;; ---------------------------------------------------------------------------
 ;; Full screen: a program drawn over the whole editor until it exits (dev.hx
-;; runs the container's editor this way). The toggle key still reaches ddt.
+;; runs the container's editor this way). A-k, A-j and A-\ still reach ddt.
 
 (struct FullView (term on-exit on-request idle rect) #:mutable)
 
@@ -529,9 +614,10 @@
          [(equal? kind 10) (wheel! t r event #f)]
          [else (forward-mouse! t r event)]))]
     [(key-event? event)
-     (if (and *key-spec* (key-matches? *key-spec* event))
-         (ddt-toggle)
-         (forward-key! t event))]
+     (let ([cmd (global-command event)])
+       (if cmd
+           (cmd)
+           (forward-key! t event)))]
     [else void])
   (set-FullView-idle! state 0)
   event-result/consume)
@@ -573,4 +659,4 @@
 (enqueue-thread-local-callback-with-delay 500
                                           (lambda ()
                                             (set! *started?* #t)
-                                            (bind-toggle-key!)))
+                                            (bind-keys!)))

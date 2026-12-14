@@ -22,12 +22,11 @@ Add the following to your `init.scm`:
 (require "ddt/ddt.scm")
 
 ;; Optional: settings (these are the defaults; see Configuration below)
-(ddt-configure! #:key "C-\\"
-                #:position 'bottom
+(ddt-configure! #:position 'bottom
                 #:height 1
                 #:shell #f
                 #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
-                             'grow "A-k" 'shrink "A-j"
+                             'grow "A-k" 'shrink "A-j" 'focus "A-\\"
                              'scroll-up "S-pageup" 'scroll-down "S-pagedown"))
 ```
 
@@ -39,29 +38,31 @@ the terminal Helix runs in, so your palette and default colours apply.
 
 | Command | Function |
 | --- | --- |
-| `:ddt-toggle` or `Ctrl+\` | Show or hide the terminal. The shell keeps running while hidden. |
-| `:ddt-grow` | Make the terminal a third taller, up to the full screen. |
-| `:ddt-shrink` | Make the terminal a third shorter. From a third, hide it. |
+| `:ddt-grow` | Open the terminal, or make it a third taller, up to the full screen. |
+| `:ddt-shrink` | Make the terminal a third shorter. From a third, hide it; the shell keeps running. |
+| `:ddt-focus` | Move the focus between the terminal and the editor. The terminal stays up. |
+| `:ddt-toggle` | Show or hide the terminal. |
 | `:ddt-new` | Open another terminal in a new tab. |
 | `:ddt-next` / `:ddt-prev` | Switch to the next or previous tab. |
-| `:ddt-send` | Run the selection, or the current line, in the terminal. |
+| `:ddt-send` | Run the selection, or the current line, in the terminal. The editor keeps the focus. |
 | `:ddt-close` | End the current terminal. `exit` in the shell does the same. |
 
 The terminal opens a third of the screen tall and only grows and shrinks in thirds. Clicking the
-editor hides it. The mouse wheel scrolls through the terminal's history, or reaches the program
+editor or the terminal gives it the focus. The terminal is drawn over the editor, so while the
+editor has the focus its last lines are hidden. The mouse wheel scrolls through the terminal's history, or reaches the program
 when it uses the mouse. Typing goes back to the live screen. **Text a program copies (OSC 52) goes
 to the system clipboard.**
 
 ## Keybindings
 
-`Ctrl+\` works from the editor and from the terminal. The other keys work while the terminal has
-focus:
+`Alt+k`, `Alt+j` and `Alt+\` work from the editor and from the terminal. The other keys work
+while the terminal has focus:
 
 | Keys | Command |
 | --- | --- |
-| `Ctrl+\` | `:ddt-toggle` |
 | `Alt+k` | `:ddt-grow` |
 | `Alt+j` | `:ddt-shrink` |
+| `Alt+\` | `:ddt-focus` |
 | `Alt+t` | `:ddt-new` |
 | `Alt+l` | `:ddt-next` |
 | `Alt+h` | `:ddt-prev` |
@@ -81,11 +82,11 @@ editor yourself:
 
 | Option | Default | Values |
 | --- | --- | --- |
-| `#:key` | `"C-\\"` | The key that shows and hides the terminal, in Helix's notation (`C-`, `A-`, `S-`). `#f` binds no key. |
+| `#:key` | `#f` | A key that shows and hides the terminal, in Helix's notation (`C-`, `A-`, `S-`), e.g. `"C-\\"`. |
 | `#:position` | `'bottom` | `'bottom` or `'top` of the screen. |
 | `#:height` | `1` | The height the terminal opens at, in thirds of the screen (`1` to `3`). |
 | `#:shell` | `#f` | The command to run, e.g. `'("zsh" "-l")`. `#f` runs `$SHELL`. |
-| `#:keys` | see above | The keys used inside the terminal, by action: `'new`, `'next`, `'prev`, `'grow`, `'shrink`, `'scroll-up`, `'scroll-down`. Only the ones you change are needed. |
+| `#:keys` | see above | The keys, by action: `'new`, `'next`, `'prev`, `'grow`, `'shrink`, `'focus`, `'scroll-up`, `'scroll-down`. Only the ones you change are needed. |
 
 ## Plugin API
 
@@ -93,13 +94,13 @@ Other plugins can run their own programs in ddt. [dev.hx](https://github.com/fab
 uses this to run a dev container's editor and shell.
 
 * `(ddt-register-profile! name #:argv thunk #:active? thunk #:label str)` adds a kind of
-  terminal. While `(active?)` is true, `Ctrl+\` opens this profile's terminal instead of a shell on
+  terminal. While `(active?)` is true, `Alt+k` opens this profile's terminal instead of a shell on
   the host.
 * `(ddt-toggle-profile! name)` shows or hides that profile's terminal.
 * `(ddt-open-fullscreen! argv on-exit #:on-request f)` runs a program over the whole editor.
-  `Ctrl+\` still reaches ddt. A program inside asks for something with `(ddt-request-host! name)`,
+  `Alt+k`, `Alt+j` and `Alt+\` still reach ddt. A program inside asks for something with `(ddt-request-host! name)`,
   and `f` gets `name`.
-* `(ddt-set-delegate! thunk)` makes `Ctrl+\` call `thunk` instead.
+* `(ddt-set-delegate! thunk)` makes opening the terminal call `thunk` instead.
 
 **Limitations:**
 * The terminal is an xterm-256color emulator: strikethrough, curly underlines and images aren't
