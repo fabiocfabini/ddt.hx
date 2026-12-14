@@ -508,6 +508,9 @@
 
 (register-hook 'post-command
                (lambda (name)
+                 (when (panel-command? name)
+                   (set! *focused?* #f)
+                   (raise-pane!))
                  (set! *keys-to-skip* (or (hash-try-get READS-KEYS name) 0))
                  (set! *menu-open?* (and (member name SHOWS-MENU) #t))))
 (register-hook 'post-insert-char (lambda (_char) (set! *menu-open?* #f)))
@@ -531,13 +534,31 @@
         event-result/consume)
       event-result/ignore))
 
+(define (pane-component)
+  (new-component! "ddt-pane" 'pane render-pane (hash "handle_event" handle-pane-event "cursor" cursor-pane)))
+
 (define (show-pane!)
   (unless *shown?*
     (set! *shown?* #t)
-    (push-component! (new-component! "ddt-pane"
-                                      'pane
-                                      render-pane
-                                      (hash "handle_event" handle-pane-event "cursor" cursor-pane)))))
+    (push-component! (pane-component))))
+
+;; Side panels of other plugins (forest's file tree) are drawn down to the
+;; bottom of the screen, over a pane opened before them. After their
+;; commands, the pane goes back on top. Not after every command: the pane
+;; would then cover pickers and prompts. Keys still reach the panels while
+;; the pane is unfocused.
+(define STAY-ABOVE '("forest-"))
+
+(define (raise-pane!)
+  (when *shown?*
+    (pop-last-component-by-name! "ddt-pane")
+    (push-component! (pane-component))))
+
+(define (panel-command? name)
+  (and (string? name)
+       (let loop ([ps STAY-ABOVE])
+         (and (not (null? ps))
+              (or (starts-with? name (car ps)) (loop (cdr ps)))))))
 
 (define (hide-pane!)
   (when *shown?*
