@@ -2,6 +2,8 @@
 
 A [Helix](https://helix-editor.com) plugin that adds a drop-down terminal.
 
+![ddt.hx demo](.github/assets/demo.gif)
+
 ## Installation and Plugin Registration
 
 ddt.hx requires [Helix's Steel fork](https://github.com/mattwparas/helix), by `mattwparas`.
