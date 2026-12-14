@@ -300,15 +300,21 @@
 ;; ---------------------------------------------------------------------------
 ;; The pane
 
+;; Helix's statusline and message line: a pane at the bottom leaves them
+;; uncovered while the editor has the focus.
+(define EDITOR-STATUS-ROWS 2)
+
 (define (pane-area rect)
   (let* ([h (area-height rect)]
+         [lift (if (and (not *focused?*) (equal? *position* 'bottom)) EDITOR-STATUS-ROWS 0)]
          [ph (if (>= *thirds* 3)
                  h
-                 (min h (max 3 (quotient (* h *thirds*) 3))))])
+                 (min h (max 3 (quotient (* h *thirds*) 3))))]
+         [ph (max 1 (min ph (- h lift)))])
     (area (area-x rect)
           (if (equal? *position* 'top)
               (area-y rect)
-              (+ (area-y rect) (- h ph)))
+              (+ (area-y rect) (- h ph lift)))
           (area-width rect)
           ph)))
 
