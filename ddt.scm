@@ -26,6 +26,7 @@
 (require "helix/keymaps.scm")
 (require-builtin helix/components)
 (require-builtin helix/core/text as text.)
+(require (prefix-in helix. "helix/commands.scm"))
 
 (require "ddt/native.scm")
 (require "ddt/keyspec.scm")
@@ -300,23 +301,43 @@
 ;; ---------------------------------------------------------------------------
 ;; The pane
 
-;; Helix's statusline and message line: a pane at the bottom leaves them
-;; uncovered while the editor has the focus.
+;; Helix's statusline and message line: a full-screen pane at the bottom
+;; leaves them uncovered while the editor has the focus.
 (define EDITOR-STATUS-ROWS 2)
+
+(define (pane-height h)
+  (if (>= *thirds* 3)
+      h
+      (min h (max 3 (quotient (* h *thirds*) 3)))))
 
 (define (pane-area rect)
   (let* ([h (area-height rect)]
-         [lift (if (and (not *focused?*) (equal? *position* 'bottom)) EDITOR-STATUS-ROWS 0)]
-         [ph (if (>= *thirds* 3)
-                 h
-                 (min h (max 3 (quotient (* h *thirds*) 3))))]
-         [ph (max 1 (min ph (- h lift)))])
+         [lift (if (and (>= *thirds* 3) (not *focused?*) (equal? *position* 'bottom)) EDITOR-STATUS-ROWS 0)]
+         [ph (max 1 (min (pane-height h) (- h lift)))])
     (area (area-x rect)
           (if (equal? *position* 'top)
               (area-y rect)
               (+ (area-y rect) (- h ph lift)))
           (area-width rect)
           ph)))
+
+;; Below full screen, the editor gives up the pane's rows (Helix's editor
+;; clipping), so the terminal sits beside it instead of over it: nothing of
+;; the editor is hidden, its statusline and key menus included.
+(define *clip* 0)
+
+(define (editor-clip rect)
+  (if (and *shown?* *active* (< *thirds* 3))
+      (pane-height (area-height rect))
+      0))
+
+(define (set-clip! n)
+  (unless (= n *clip*)
+    (set! *clip* n)
+    (set-editor-clip-top! (if (equal? *position* 'top) n 0))
+    (set-editor-clip-bottom! (if (equal? *position* 'top) 0 n))
+    ;; The editor was already drawn with the old clip this frame.
+    (enqueue-thread-local-callback (lambda () (helix.redraw)))))
 
 ;; The terminal part of the pane: all but the title row, which sits on the
 ;; edge next to the editor.
@@ -358,6 +379,7 @@
     (frame-set-string! buf (max x0 (- (+ x0 w) (string-length right))) y right base)))
 
 (define (render-pane _state rect buf)
+  (set-clip! (if (menu-open?) 0 (editor-clip rect)))
   (when (and *active* (not (menu-open?)))
     (let* ([p (pane-area rect)]
            [r (term-area p)])
@@ -522,6 +544,7 @@
     (set! *shown?* #f)
     (set! *focused?* #f)
     (close-menu!)
+    (set-clip! 0)
     (pop-last-component-by-name! "ddt-pane")))
 
 ;; Show `profile`'s terminal: the current one if it is of that profile, else

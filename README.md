@@ -48,8 +48,8 @@ the terminal Helix runs in, so your palette and default colours apply.
 | `:ddt-close` | End the current terminal. `exit` in the shell does the same. |
 
 The terminal opens a third of the screen tall and only grows and shrinks in thirds. Clicking the
-editor or the terminal gives it the focus. The terminal is drawn over the editor, so while the
-editor has the focus its last lines are hidden. The mouse wheel scrolls through the terminal's history, or reaches the program
+editor or the terminal gives it the focus. The editor makes room for the terminal, so none of
+it is hidden; at full screen the terminal covers it. The mouse wheel scrolls through the terminal's history, or reaches the program
 when it uses the mouse. Typing goes back to the live screen. **Text a program copies (OSC 52) goes
 to the system clipboard.**
 
@@ -105,9 +105,10 @@ uses this to run a dev container's editor and shell.
 **Limitations:**
 * The terminal is an xterm-256color emulator: strikethrough, curly underlines and images aren't
   drawn.
-* Helix draws its key menus under plugins, and doesn't tell them when one is open. While the
-  editor has the focus, the terminal steps aside for the menus of Helix's default keys (`Space`, `g`,
-  `z`, `Z`, `m`, `[`, `]`, `Ctrl+w`). A menu under a key you added yourself stays covered.
+* Helix's key menus (`Space`, `g`, ...) only get the editor's part of the screen, and Helix doesn't
+  tell plugins when one is open. The terminal steps aside while a menu of one of Helix's default keys
+  is open (`Space`, `g`, `z`, `Z`, `m`, `[`, `]`, `Ctrl+w`). A menu under a key you added yourself
+  may be cut short.
 * Tested on Linux x86_64.
 
 ## Dependencies
