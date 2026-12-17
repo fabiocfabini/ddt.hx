@@ -42,6 +42,9 @@ fn create_module() -> FFIModule {
         .register_fn("term-title", Term::title)
         .register_fn("term-take-request!", Term::take_request)
         .register_fn("term-take-clipboard!", Term::take_clipboard)
+        .register_fn("term-select!", Term::select)
+        .register_fn("term-select-clear!", Term::select_clear)
+        .register_fn("term-selection-text", Term::selection_text)
         .register_fn("ddt-request-host!", host_request);
     module
 }
@@ -74,6 +77,9 @@ struct State {
     /// that dies without popping its kitty flags doesn't leave the shell
     /// with them.
     protocol_owner: Option<i32>,
+    /// Selected text on the visible screen: first and last cell (row, col),
+    /// both included, in reading order. Drawn reversed.
+    selection: Option<((u16, u16), (u16, u16))>,
 }
 
 impl State {
@@ -81,12 +87,19 @@ impl State {
         if bytes.is_empty() {
             return false;
         }
-        // Typing snaps the view back to the live screen.
+        // Typing ends a selection and snaps the view back to the live screen.
+        self.clear_selection();
         if self.parser.screen().scrollback() > 0 {
             self.parser.screen_mut().set_scrollback(0);
             self.dirty = true;
         }
         self.writer.write_all(bytes).is_ok() && self.writer.flush().is_ok()
+    }
+
+    fn clear_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.dirty = true;
+        }
     }
 
     /// Note who changed the key protocol, after output was processed.
@@ -203,6 +216,7 @@ impl Term {
             exit: None,
             eof: false,
             protocol_owner: None,
+            selection: None,
         }));
 
         let st = state.clone();
@@ -307,6 +321,7 @@ impl Term {
             return;
         }
         s.parser.set_size(rows, cols);
+        s.selection = None;
         let _ = s.master.resize(PtySize {
             rows: rows.get(),
             cols: cols.get(),
@@ -340,6 +355,8 @@ impl Term {
         let mut s = self.0.lock().unwrap();
         let cur = s.parser.screen().scrollback() as isize;
         let want = (cur + delta).max(0) as usize;
+        // The selection is of the cells on screen: they change.
+        s.selection = None;
         s.parser.screen_mut().set_scrollback(want);
         s.dirty = true;
         s.parser.screen().scrollback() as isize
@@ -388,6 +405,34 @@ impl Term {
             .take()
     }
 
+    /// `(term-select! t row col row col)`: select from one cell to another
+    /// (either order, both included; clamped to the screen).
+    fn select(&self, r0: isize, c0: isize, r1: isize, c1: isize) {
+        let mut s = self.0.lock().unwrap();
+        let (rows, cols) = s.parser.screen().size();
+        let clamp = |r: isize, c: isize| {
+            (
+                r.clamp(0, rows.get() as isize - 1) as u16,
+                c.clamp(0, cols.get() as isize - 1) as u16,
+            )
+        };
+        let (a, b) = (clamp(r0, c0), clamp(r1, c1));
+        s.selection = Some(if a <= b { (a, b) } else { (b, a) });
+        s.dirty = true;
+    }
+
+    fn select_clear(&self) {
+        self.0.lock().unwrap().clear_selection();
+    }
+
+    /// The selected text (trailing blanks of each line dropped), or #f.
+    fn selection_text(&self) -> Option<String> {
+        let s = self.0.lock().unwrap();
+        let ((r0, c0), (r1, c1)) = s.selection?;
+        let text = selected_text(s.parser.screen(), (r0, c0), (r1, c1));
+        (!text.is_empty()).then_some(text)
+    }
+
     /// `#(row col visible?)`. Hidden while scrolled back.
     fn cursor(&self) -> Vec<FFIValue> {
         let s = self.0.lock().unwrap();
@@ -406,7 +451,7 @@ impl Term {
     /// 8 inverse, 16 dim.
     fn runs(&self) -> Vec<FFIValue> {
         let s = self.0.lock().unwrap();
-        render::runs(s.parser.screen())
+        render::runs(s.parser.screen(), s.selection)
             .into_iter()
             .map(|r| {
                 FFIValue::Vector(
@@ -440,6 +485,15 @@ fn resolve_program(prog: &str, path: Option<&std::ffi::OsStr>) -> Option<std::pa
         })
 }
 
+fn selected_text(screen: &vt100::Screen, (r0, c0): (u16, u16), (r1, c1): (u16, u16)) -> String {
+    // contents_between stops before its end column; a wide character's
+    // second half counts as the character.
+    let text = screen.contents_between(r0, c0, r1, c1 + 1);
+    let lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
+    // Blank rows past the end of the text are not part of it.
+    lines.join("\n").trim_end_matches('\n').to_string()
+}
+
 fn wait_code(child: &mut (dyn Child + Send + Sync)) -> i32 {
     match child.wait() {
         Ok(status) => status.exit_code() as i32,
@@ -465,7 +519,14 @@ pub mod render {
         }
     }
 
-    pub fn runs(screen: &vt100::Screen) -> Vec<Run> {
+    type Selection = Option<((u16, u16), (u16, u16))>;
+
+    fn selected(sel: Selection, row: u16, col: u16) -> bool {
+        sel.is_some_and(|(a, b)| a <= (row, col) && (row, col) <= b)
+    }
+
+    /// `selection`: cells drawn reversed.
+    pub fn runs(screen: &vt100::Screen, selection: Selection) -> Vec<Run> {
         let (rows, cols) = screen.size();
         let mut out = Vec::new();
         for row in 0..rows.get() {
@@ -482,6 +543,11 @@ pub mod render {
                     | (cell.underline() as u8) << 2
                     | (cell.inverse() as u8) << 3
                     | (cell.dim() as u8) << 4;
+                let flags = if selected(selection, row, col) {
+                    flags ^ 8
+                } else {
+                    flags
+                };
                 let (fg, bg) = (color(cell.fgcolor()), color(cell.bgcolor()));
                 let contents = cell.contents();
                 let text: &str = if contents.is_empty() { " " } else { contents };
@@ -669,11 +735,41 @@ mod tests {
     }
 
     #[test]
+    fn selection_text_and_drawing() {
+        let t = sh("printf 'first line   \\nsecond\\nthird'", 4, &[]);
+        wait_exit(&t);
+        assert_eq!(t.selection_text(), None);
+        // Backwards, from row 1 col 2 to row 0 col 6: "line" onwards.
+        t.select(1, 2, 0, 6);
+        assert_eq!(t.selection_text().as_deref(), Some("line\nsec"));
+        // Clamped to the screen.
+        t.select(2, 0, 99, 99);
+        assert_eq!(t.selection_text().as_deref(), Some("third"));
+        // A single cell.
+        t.select(0, 0, 0, 0);
+        assert_eq!(t.selection_text().as_deref(), Some("f"));
+        {
+            let s = t.0.lock().unwrap();
+            let runs = render::runs(s.parser.screen(), s.selection);
+            assert_eq!(runs[0].text, "f");
+            assert_eq!(runs[0].flags & 8, 8);
+            assert_eq!(runs[1].flags & 8, 0);
+        }
+        // Scrolling and typing end it.
+        t.scroll(1);
+        assert_eq!(t.selection_text(), None);
+        t.select(0, 0, 0, 3);
+        assert!(t.selection_text().is_some());
+        t.select_clear();
+        assert_eq!(t.selection_text(), None);
+    }
+
+    #[test]
     fn runs_carry_dim_and_colours() {
         let t = sh("printf '\\033[2;31mdim\\033[0m plain'", 3, &[]);
         wait_exit(&t);
         let s = t.0.lock().unwrap();
-        let runs = render::runs(s.parser.screen());
+        let runs = render::runs(s.parser.screen(), None);
         let dim = runs.iter().find(|r| r.text.starts_with("dim")).unwrap();
         assert_eq!(dim.fg, 1);
         assert_eq!(dim.flags & 16, 16);

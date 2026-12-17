@@ -17,6 +17,9 @@
                           term-title
                           term-take-request!
                           term-take-clipboard!
+                          term-select!
+                          term-select-clear!
+                          term-selection-text
                           ddt-request-host!))
 
 (provide term-spawn
@@ -36,4 +39,7 @@
          term-title
          term-take-request!
          term-take-clipboard!
+         term-select!
+         term-select-clear!
+         term-selection-text
          ddt-request-host!)

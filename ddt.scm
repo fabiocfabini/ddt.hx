@@ -4,6 +4,8 @@
 ;; screen tall; A-k again grows it a third at a time, A-j shrinks it, and
 ;; from a third hides it (the shell keeps running). A-\ moves the focus
 ;; between the terminal and the editor while the terminal stays up.
+;; Drag the mouse over the terminal to copy text to the clipboard; A-v
+;; pastes the clipboard into it.
 ;;
 ;; Load from init.scm:
 ;;   (require "ddt/ddt.scm")
@@ -14,7 +16,8 @@
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
 ;;                                'grow "A-k" 'shrink "A-j" 'focus "A-\\"
-;;                                'scroll-up "S-pageup" 'scroll-down "S-pagedown"))
+;;                                'scroll-up "S-pageup" 'scroll-down "S-pagedown"
+;;                                'paste "A-v"))
 ;;
 ;; Other plugins can add terminal profiles (ddt-register-profile!): A-k
 ;; opens the terminal of the first active profile, e.g. a shell
@@ -75,10 +78,13 @@
         'scroll-up
         "S-pageup"
         'scroll-down
-        "S-pagedown"))
+        "S-pagedown"
+        'paste
+        "A-v"))
 
 ;; action symbol -> key string, and action symbol -> parsed key
 (define *key-strings* (hash))
+(define ALL-ACTIONS '(new next prev grow shrink focus scroll-up scroll-down paste))
 (define *pane-keys* '())
 
 ;; The keys that also work outside the pane: Helix binds them in the editor,
@@ -90,10 +96,10 @@
         (foldl (lambda (action h)
                  (hash-insert h action (or (hash-try-get keys action) (hash-ref DEFAULT-KEYS action))))
                (hash)
-               (list 'new 'next 'prev 'grow 'shrink 'focus 'scroll-up 'scroll-down)))
+               ALL-ACTIONS))
   (set! *pane-keys*
         (map (lambda (action) (cons action (parse-key (hash-ref *key-strings* action))))
-             (list 'new 'next 'prev 'grow 'shrink 'focus 'scroll-up 'scroll-down))))
+             ALL-ACTIONS)))
 
 (set-pane-keys! (hash))
 
@@ -427,6 +433,45 @@
           [(equal? action 'focus) ddt-focus]
           [else #f]))))
 
+;; Mouse selection: a drag over the terminal selects text (unless the
+;; program there takes the mouse itself), and letting go copies it to the
+;; clipboard. *sel-anchor*: the cell the drag started on, while dragging.
+(define *sel-anchor* #f)
+
+(define (program-mouse? t)
+  (equal? (term-wheel-mode t) "report"))
+
+;; The terminal cell under the mouse, as (row . col); outside the terminal,
+;; the nearest one (term-select! clamps).
+(define (mouse-cell event)
+  (cons (- (event-mouse-row event) (area-y *term-area*)) (- (event-mouse-col event) (area-x *term-area*))))
+
+(define (start-selection! t event)
+  (term-select-clear! t)
+  (set! *sel-anchor* (mouse-cell event)))
+
+;; A drag (kind 6) extends the selection, the release (kind 3) copies it.
+(define (selection-mouse! t event kind)
+  (let ([cell (mouse-cell event)])
+    (term-select! t (car *sel-anchor*) (cdr *sel-anchor*) (car cell) (cdr cell))
+    (when (equal? kind 3)
+      (set! *sel-anchor* #f)
+      (copy-selection! t))))
+
+(define (copy-selection! t)
+  (let ([text (term-selection-text t)])
+    (when text
+      (set-register! #\+ (list text))
+      (set-status! (string-append "ddt: copied " (number->string (string-length text)) " characters")))))
+
+;; Paste Helix's clipboard (the + register) into the terminal, as a
+;; bracketed paste when the program asked for one.
+(define (paste-clipboard! t)
+  (let ([values (register->value #\+)])
+    (if (or (null? values) (equal? values '("")))
+        (set-status! "ddt: the clipboard is empty")
+        (term-paste! t (string-join values "\n")))))
+
 (define (scroll-page! t up?)
   (let ([n (max 1 (quotient (if *term-area* (area-height *term-area*) 10) 2))])
     (term-scroll! t (if up? n (- 0 n)))))
@@ -446,6 +491,10 @@
     [(mouse-event? event)
      (let ([kind (event-mouse-kind event)])
        (cond
+         ;; A drag that started on the terminal goes on wherever the mouse is.
+         [(and *sel-anchor* (member kind '(3 6)))
+          (selection-mouse! t event kind)
+          event-result/consume]
          [(not (mouse-in-rect? event *pane-area*))
           ;; A click on the editor gives it the focus, and the click.
           (if (and kind (<= kind 2))
@@ -457,6 +506,8 @@
           (cond
             [(equal? kind 11) (wheel! t *term-area* event #t)]
             [(equal? kind 10) (wheel! t *term-area* event #f)]
+            [(and (equal? kind 0) (mouse-in-rect? event *term-area*) (not (program-mouse? t)))
+             (start-selection! t event)]
             [else (forward-mouse! t *term-area* event)])
           event-result/consume]))]
     [(key-event? event)
@@ -470,6 +521,7 @@
                [(equal? action 'prev) (ddt-prev)]
                [(equal? action 'scroll-up) (scroll-page! t #t)]
                [(equal? action 'scroll-down) (scroll-page! t #f)]
+               [(equal? action 'paste) (paste-clipboard! t)]
                [else (forward-key! t event)]))))
      event-result/consume]
     [else event-result/consume]))
@@ -543,7 +595,9 @@
           [(and kind (<= kind 2))
            (set! *focused?* #t)
            (when (mouse-in-rect? event *term-area*)
-             (forward-mouse! t *term-area* event))]
+             (if (and (equal? kind 0) (not (program-mouse? t)))
+                 (start-selection! t event)
+                 (forward-mouse! t *term-area* event)))]
           [else void])
         event-result/consume)
       event-result/ignore))
@@ -578,6 +632,7 @@
   (when *shown?*
     (set! *shown?* #f)
     (set! *focused?* #f)
+    (set! *sel-anchor* #f)
     (close-menu!)
     (set-clip! 0)
     (pop-last-component-by-name! "ddt-pane")))
