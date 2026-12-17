@@ -106,9 +106,14 @@ uses this to run a dev container's editor and shell.
 * The terminal is an xterm-256color emulator: strikethrough, curly underlines and images aren't
   drawn.
 * Helix's key menus (`Space`, `g`, ...) only get the editor's part of the screen, and Helix doesn't
-  tell plugins when one is open. The terminal steps aside while a menu of one of Helix's default keys
-  is open (`Space`, `g`, `z`, `Z`, `m`, `[`, `]`, `Ctrl+w`). A menu under a key you added yourself
-  may be cut short.
+  tell plugins when one is open. A terminal at the top or bottom, or at full screen, steps aside
+  while a menu of one of Helix's default keys is open (`Space`, `g`, `z`, `Z`, `m`, `[`, `]`,
+  `Ctrl+w`). A menu under a key you added yourself may be cut short.
+* Text can't be selected with the mouse in a program that uses the mouse itself (tmux, vim with
+  `mouse=a`): the drags go to the program.
+* `Shift+Enter`, `Ctrl+Enter` and the like only reach the terminal's programs if the terminal Helix
+  runs in sends them as keys of their own (kitty, WezTerm, Ghostty, foot, or tmux with
+  `extended-keys`).
 * Tested on Linux x86_64.
 
 ## Dependencies
