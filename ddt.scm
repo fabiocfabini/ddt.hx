@@ -11,8 +11,9 @@
 ;;   (require "ddt/ddt.scm")
 ;; Optional configuration (these are the defaults):
 ;;   (ddt-configure! #:key #f             ; a key that shows/hides it, e.g. "C-\\"
-;;                   #:position 'bottom   ; 'bottom | 'top
-;;                   #:height 1           ; opening height, in thirds (1-3)
+;;                   #:position 'bottom   ; 'bottom | 'top | 'left
+;;                   #:height 1           ; opening size, in thirds (1-3): of the
+;;                                        ; height, or of the width on the left
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
 ;;                                'grow "A-k" 'shrink "A-j" 'focus "A-\\"
@@ -112,8 +113,8 @@
                         #:height [height *start-height*]
                         #:shell [shell *shell*]
                         #:keys [keys (hash)])
-  (unless (member position '(bottom top))
-    (error "ddt-configure!: #:position must be 'bottom or 'top" position))
+  (unless (member position '(bottom top left))
+    (error "ddt-configure!: #:position must be 'bottom, 'top or 'left" position))
   (set! *key* key)
   (set! *key-spec* (and key (parse-key key)))
   (set! *position* position)
@@ -316,16 +317,49 @@
       h
       (min h (max 3 (quotient (* h *thirds*) 3)))))
 
+(define (left?)
+  (equal? *position* 'left))
+
+;; On the left, the pane is a third of the width (two thirds, ...) the
+;; editor and forest leave; never narrower than this.
+(define MIN-PANE-WIDTH 20)
+
+(define (pane-width w)
+  (min w (max MIN-PANE-WIDTH (quotient (* w *thirds*) 3))))
+
+;; forest's file tree, when it is open on the left, keeps the screen's left
+;; edge: the pane goes next to it. forest's functions are reached through
+;; init.scm's environment (ddt doesn't need forest), looked up once.
+(define *forest-probe* #f)
+
+(define (forest-left-width)
+  (unless *forest-probe*
+    (set! *forest-probe*
+          (with-handler
+           (lambda (_) 'none)
+           (eval-string
+            "(lambda () (if (and (forest-snacks-active?) (equal? (forest-snacks-side) 'left)) (forest-snacks-width) 0))"))))
+  (if (procedure? *forest-probe*)
+      (with-handler (lambda (_) 0) (*forest-probe*))
+      0))
+
 (define (pane-area rect)
   (let* ([h (area-height rect)]
-         [lift (if (and (>= *thirds* 3) (not *focused?*) (equal? *position* 'bottom)) EDITOR-STATUS-ROWS 0)]
+         [lift (if (and (>= *thirds* 3) (not *focused?*) (not (equal? *position* 'top))) EDITOR-STATUS-ROWS 0)]
          [ph (max 1 (min (pane-height h) (- h lift)))])
-    (area (area-x rect)
-          (if (equal? *position* 'top)
-              (area-y rect)
-              (+ (area-y rect) (- h ph lift)))
-          (area-width rect)
-          ph)))
+    (cond
+      [(and (left?) (< *thirds* 3))
+       (let* ([fw (min (forest-left-width) (- (area-width rect) 1))]
+              [pw (pane-width (- (area-width rect) fw))])
+         (area (+ (area-x rect) fw) (area-y rect) pw h))]
+      [(left?) (area (area-x rect) (area-y rect) (area-width rect) ph)]
+      [else
+       (area (area-x rect)
+             (if (equal? *position* 'top)
+                 (area-y rect)
+                 (+ (area-y rect) (- h ph lift)))
+             (area-width rect)
+             ph)])))
 
 ;; Below full screen, the editor gives up the pane's rows (Helix's editor
 ;; clipping), so the terminal sits beside it instead of over it: nothing of
@@ -333,30 +367,54 @@
 (define *clip* 0)
 
 (define (editor-clip rect)
-  (if (and *shown?* *active* (< *thirds* 3))
-      (pane-height (area-height rect))
-      0))
+  (cond
+    [(not (and *shown?* *active* (< *thirds* 3))) 0]
+    [(left?) (pane-width (- (area-width rect) (forest-left-width)))]
+    [else (pane-height (area-height rect))]))
 
+;; On the left, forest sets the editor's left clip to its own width every
+;; time it draws; the pane, drawn after it (raise-pane!), adds its width
+;; each time too.
 (define (set-clip! n)
+  (when (left?)
+    (set-editor-clip-left! (+ (forest-left-width) n)))
   (unless (= n *clip*)
     (set! *clip* n)
-    (set-editor-clip-top! (if (equal? *position* 'top) n 0))
-    (set-editor-clip-bottom! (if (equal? *position* 'top) 0 n))
+    (unless (left?)
+      (set-editor-clip-top! (if (equal? *position* 'top) n 0))
+      (set-editor-clip-bottom! (if (equal? *position* 'top) 0 n)))
     ;; The editor was already drawn with the old clip this frame.
     (enqueue-thread-local-callback (lambda () (helix.redraw)))))
 
+;; On the left (below full screen), a rule down the pane's right edge
+;; parts the terminal from the editor.
+(define (side-rule?)
+  (and (left?) (< *thirds* 3)))
+
 ;; The terminal part of the pane: all but the title row, which sits on the
-;; edge next to the editor.
+;; edge next to the editor, and the side rule.
 (define (term-area p)
   (area (area-x p)
         (if (equal? *position* 'top) (area-y p) (+ 1 (area-y p)))
-        (area-width p)
+        (max 1 (- (area-width p) (if (side-rule?) 1 0)))
         (max 1 (- (area-height p) 1))))
+
+(define (draw-side-rule! buf p)
+  (let ([x (+ (area-x p) (area-width p) -1)]
+        [style (theme-scope-ref "ui.window")])
+    (frame-set-string! buf x (area-y p) "┐" style)
+    (let loop ([y (+ 1 (area-y p))])
+      (when (< y (+ (area-y p) (area-height p)))
+        (frame-set-string! buf x y "│" style)
+        (loop (+ y 1))))))
 
 (define (title-row p)
   (if (equal? *position* 'top)
       (+ (area-y p) (- (area-height p) 1))
       (area-y p)))
+
+;; Below this width, the title row leaves out the focus key's hint.
+(define NARROW-PANE 60)
 
 ;; The title row is a rule in the colour of Helix's split borders, with the
 ;; tabs set into it: the editor's statusline stays the only bar on screen.
@@ -375,9 +433,12 @@
                                    (string-append "history -" (number->string scroll) " · ")
                                    "")
                                (number->string *thirds*)
-                               "/3 · "
-                               (hash-ref *key-strings* 'focus)
-                               (if *focused?* " editor " " terminal "))]
+                               ;; A narrow pane keeps its room for the tabs.
+                               (if (< w NARROW-PANE)
+                                   "/3 "
+                                   (string-append "/3 · "
+                                                  (hash-ref *key-strings* 'focus)
+                                                  (if *focused?* " editor " " terminal "))))]
          [right-x (max x0 (- (+ x0 w) (string-length right) 2))])
     (frame-set-string! buf x0 y (make-string w #\─) rule)
     (let loop ([ss *sessions*]
@@ -399,14 +460,16 @@
     (frame-set-string! buf right-x y right muted)))
 
 (define (render-pane _state rect buf)
-  (set-clip! (if (menu-open?) 0 (editor-clip rect)))
-  (when (and *active* (not (menu-open?)))
+  (set-clip! (if (steps-aside?) 0 (editor-clip rect)))
+  (when (and *active* (not (steps-aside?)))
     (let* ([p (pane-area rect)]
            [r (term-area p)])
       (set! *pane-area* p)
       (set! *term-area* r)
       (buffer/clear buf p)
       (draw-title! buf p)
+      (when (side-rule?)
+        (draw-side-rule! buf p))
       (draw-term! (Session-term *active*) r buf))))
 
 (define (cursor-pane _state _rect)
@@ -571,6 +634,11 @@
 
 (define (menu-open?)
   (and (not *focused?*) (or *menu-open?* *sticky-menu?*)))
+
+;; Whether the pane steps aside for a menu: the menus open bottom right, so
+;; a pane on the left is in their way only at full screen.
+(define (steps-aside?)
+  (and (menu-open?) (or (not (left?)) (>= *thirds* 3))))
 
 (register-hook 'post-command
                (lambda (name)
