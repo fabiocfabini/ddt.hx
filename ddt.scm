@@ -11,9 +11,9 @@
 ;;   (require "ddt/ddt.scm")
 ;; Optional configuration (these are the defaults):
 ;;   (ddt-configure! #:key #f             ; a key that shows/hides it, e.g. "C-\\"
-;;                   #:position 'bottom   ; 'bottom | 'top | 'left
+;;                   #:position 'bottom   ; 'bottom | 'top | 'left | 'right
 ;;                   #:height 1           ; opening size, in thirds (1-3): of the
-;;                                        ; height, or of the width on the left
+;;                                        ; height, or of the width on a side
 ;;                   #:shell #f           ; argv, e.g. '("zsh" "-l"); #f: $SHELL
 ;;                   #:keys (hash 'new "A-t" 'next "A-l" 'prev "A-h"
 ;;                                'grow "A-k" 'shrink "A-j" 'focus "A-\\"
@@ -113,8 +113,8 @@
                         #:height [height *start-height*]
                         #:shell [shell *shell*]
                         #:keys [keys (hash)])
-  (unless (member position '(bottom top left))
-    (error "ddt-configure!: #:position must be 'bottom, 'top or 'left" position))
+  (unless (member position '(bottom top left right))
+    (error "ddt-configure!: #:position must be 'bottom, 'top, 'left or 'right" position))
   (set! *key* key)
   (set! *key-spec* (and key (parse-key key)))
   (set! *position* position)
@@ -317,30 +317,35 @@
       h
       (min h (max 3 (quotient (* h *thirds*) 3)))))
 
-(define (left?)
-  (equal? *position* 'left))
+;; 'left and 'right: a pane beside the editor, sized in thirds of the width.
+(define (side?)
+  (member *position* '(left right)))
 
-;; On the left, the pane is a third of the width (two thirds, ...) the
-;; editor and forest leave; never narrower than this.
+(define (right?)
+  (equal? *position* 'right))
+
+;; Beside the editor, the pane is a third of the width (two thirds, ...)
+;; the editor and forest leave; never narrower than this.
 (define MIN-PANE-WIDTH 20)
 
 (define (pane-width w)
   (min w (max MIN-PANE-WIDTH (quotient (* w *thirds*) 3))))
 
-;; forest's file tree, when it is open on the left, keeps the screen's left
-;; edge: the pane goes next to it. forest's functions are reached through
-;; init.scm's environment (ddt doesn't need forest), looked up once.
+;; forest's file tree, when it is open on the pane's side, keeps the
+;; screen's edge: the pane goes next to it. forest's functions are reached
+;; through init.scm's environment (ddt doesn't need forest), looked up once.
 (define *forest-probe* #f)
 
-(define (forest-left-width)
+;; forest's width on the pane's side, or 0.
+(define (forest-width)
   (unless *forest-probe*
     (set! *forest-probe*
           (with-handler
            (lambda (_) 'none)
            (eval-string
-            "(lambda () (if (and (forest-snacks-active?) (equal? (forest-snacks-side) 'left)) (forest-snacks-width) 0))"))))
-  (if (procedure? *forest-probe*)
-      (with-handler (lambda (_) 0) (*forest-probe*))
+            "(lambda (side) (if (and (forest-snacks-active?) (equal? (forest-snacks-side) side)) (forest-snacks-width) 0))"))))
+  (if (and (side?) (procedure? *forest-probe*))
+      (with-handler (lambda (_) 0) (*forest-probe* *position*))
       0))
 
 (define (pane-area rect)
@@ -348,11 +353,12 @@
          [lift (if (and (>= *thirds* 3) (not *focused?*) (not (equal? *position* 'top))) EDITOR-STATUS-ROWS 0)]
          [ph (max 1 (min (pane-height h) (- h lift)))])
     (cond
-      [(and (left?) (< *thirds* 3))
-       (let* ([fw (min (forest-left-width) (- (area-width rect) 1))]
-              [pw (pane-width (- (area-width rect) fw))])
-         (area (+ (area-x rect) fw) (area-y rect) pw h))]
-      [(left?) (area (area-x rect) (area-y rect) (area-width rect) ph)]
+      [(and (side?) (< *thirds* 3))
+       (let* ([w (area-width rect)]
+              [fw (min (forest-width) (- w 1))]
+              [pw (pane-width (- w fw))])
+         (area (if (right?) (- (+ (area-x rect) w) fw pw) (+ (area-x rect) fw)) (area-y rect) pw h))]
+      [(side?) (area (area-x rect) (area-y rect) (area-width rect) ph)]
       [else
        (area (area-x rect)
              (if (equal? *position* 'top)
@@ -369,40 +375,43 @@
 (define (editor-clip rect)
   (cond
     [(not (and *shown?* *active* (< *thirds* 3))) 0]
-    [(left?) (pane-width (- (area-width rect) (forest-left-width)))]
+    [(side?) (pane-width (- (area-width rect) (forest-width)))]
     [else (pane-height (area-height rect))]))
 
-;; On the left, forest sets the editor's left clip to its own width every
-;; time it draws; the pane, drawn after it (raise-pane!), adds its width
-;; each time too.
+;; Beside the editor, forest (on the same side) sets the editor's clip on
+;; that side to its own width every time it draws; the pane, drawn after
+;; it (raise-pane!), adds its width each time too.
 (define (set-clip! n)
-  (when (left?)
-    (set-editor-clip-left! (+ (forest-left-width) n)))
+  (cond
+    [(right?) (set-editor-clip-right! (+ (forest-width) n))]
+    [(side?) (set-editor-clip-left! (+ (forest-width) n))]
+    [else void])
   (unless (= n *clip*)
     (set! *clip* n)
-    (unless (left?)
+    (unless (side?)
       (set-editor-clip-top! (if (equal? *position* 'top) n 0))
       (set-editor-clip-bottom! (if (equal? *position* 'top) 0 n)))
     ;; The editor was already drawn with the old clip this frame.
     (enqueue-thread-local-callback (lambda () (helix.redraw)))))
 
-;; On the left (below full screen), a rule down the pane's right edge
+;; Beside the editor (below full screen), a rule down the pane's edge
 ;; parts the terminal from the editor.
 (define (side-rule?)
-  (and (left?) (< *thirds* 3)))
+  (and (side?) (< *thirds* 3)))
 
 ;; The terminal part of the pane: all but the title row, which sits on the
 ;; edge next to the editor, and the side rule.
 (define (term-area p)
-  (area (area-x p)
-        (if (equal? *position* 'top) (area-y p) (+ 1 (area-y p)))
-        (max 1 (- (area-width p) (if (side-rule?) 1 0)))
-        (max 1 (- (area-height p) 1))))
+  (let ([rule (if (side-rule?) 1 0)])
+    (area (+ (area-x p) (if (right?) rule 0))
+          (if (equal? *position* 'top) (area-y p) (+ 1 (area-y p)))
+          (max 1 (- (area-width p) rule))
+          (max 1 (- (area-height p) 1)))))
 
 (define (draw-side-rule! buf p)
-  (let ([x (+ (area-x p) (area-width p) -1)]
+  (let ([x (if (right?) (area-x p) (+ (area-x p) (area-width p) -1))]
         [style (theme-scope-ref "ui.window")])
-    (frame-set-string! buf x (area-y p) "┐" style)
+    (frame-set-string! buf x (area-y p) (if (right?) "┌" "┐") style)
     (let loop ([y (+ 1 (area-y p))])
       (when (< y (+ (area-y p) (area-height p)))
         (frame-set-string! buf x y "│" style)
@@ -635,10 +644,11 @@
 (define (menu-open?)
   (and (not *focused?*) (or *menu-open?* *sticky-menu?*)))
 
-;; Whether the pane steps aside for a menu: the menus open bottom right, so
-;; a pane on the left is in their way only at full screen.
+;; Whether the pane steps aside for a menu: beside the editor, Helix keeps
+;; its menus in the editor's part of the screen, so the pane is in their
+;; way only at full screen.
 (define (steps-aside?)
-  (and (menu-open?) (or (not (left?)) (>= *thirds* 3))))
+  (and (menu-open?) (or (not (side?)) (>= *thirds* 3))))
 
 (register-hook 'post-command
                (lambda (name)
