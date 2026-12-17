@@ -69,6 +69,11 @@ struct State {
     exit: Option<i32>,
     /// Set by the reader at EOF; the exit code is reported only after it.
     eof: bool,
+    /// The foreground process group that last changed the key protocol.
+    /// The protocol holds only while it stays in the foreground: a program
+    /// that dies without popping its kitty flags doesn't leave the shell
+    /// with them.
+    protocol_owner: Option<i32>,
 }
 
 impl State {
@@ -82,6 +87,27 @@ impl State {
             self.dirty = true;
         }
         self.writer.write_all(bytes).is_ok() && self.writer.flush().is_ok()
+    }
+
+    /// Note who changed the key protocol, after output was processed.
+    fn note_protocol_owner(&mut self) {
+        let hooks = self.parser.callbacks_mut();
+        if std::mem::take(&mut hooks.protocol_changed) {
+            self.protocol_owner = self.master.process_group_leader();
+        }
+    }
+
+    /// The key protocol in force: the requested one while its owner is in
+    /// the foreground, else the legacy encoding.
+    fn protocol(&mut self) -> keys::Protocol {
+        let proto = self.parser.callbacks().protocol();
+        if proto != keys::Protocol::default()
+            && self.master.process_group_leader() != self.protocol_owner
+        {
+            self.parser.callbacks_mut().reset_protocol();
+            return keys::Protocol::default();
+        }
+        proto
     }
 }
 
@@ -176,6 +202,7 @@ impl Term {
             dirty: true,
             exit: None,
             eof: false,
+            protocol_owner: None,
         }));
 
         let st = state.clone();
@@ -189,12 +216,17 @@ impl Term {
                         // Keep the lines the user scrolled to in view while
                         // output flows.
                         let offset = s.parser.screen().scrollback();
-                        let before = if offset > 0 { history_len(&mut s.parser) } else { 0 };
+                        let before = if offset > 0 {
+                            history_len(&mut s.parser)
+                        } else {
+                            0
+                        };
                         s.parser.process(&buf[..n]);
                         if offset > 0 {
                             let added = history_len(&mut s.parser).saturating_sub(before);
                             s.parser.screen_mut().set_scrollback(offset + added);
                         }
+                        s.note_protocol_owner();
                         let replies = std::mem::take(&mut s.parser.callbacks_mut().replies);
                         if !replies.is_empty() {
                             let _ = s.writer.write_all(&replies);
@@ -225,7 +257,8 @@ impl Term {
     fn key(&self, name: String, ch: String, mods: isize) -> bool {
         let mut s = self.0.lock().unwrap();
         let app_cursor = s.parser.screen().application_cursor();
-        let bytes = keys::encode(&name, ch.chars().next(), mods as u8, app_cursor);
+        let proto = s.protocol();
+        let bytes = keys::encode(&name, ch.chars().next(), mods as u8, app_cursor, proto);
         s.send(&bytes)
     }
 
@@ -346,7 +379,13 @@ impl Term {
 
     /// `(term-take-clipboard! t)`: text the program copied (OSC 52), or #f.
     fn take_clipboard(&self) -> Option<String> {
-        self.0.lock().unwrap().parser.callbacks_mut().clipboard.take()
+        self.0
+            .lock()
+            .unwrap()
+            .parser
+            .callbacks_mut()
+            .clipboard
+            .take()
     }
 
     /// `#(row col visible?)`. Hidden while scrolled back.
@@ -555,10 +594,21 @@ mod tests {
 
     #[test]
     fn scrolls_back_through_history() {
-        let t = sh("i=1; while [ $i -le 30 ]; do echo line$i; i=$((i+1)); done", 5, &[]);
+        let t = sh(
+            "i=1; while [ $i -le 30 ]; do echo line$i; i=$((i+1)); done",
+            5,
+            &[],
+        );
         wait_exit(&t);
         // The live screen holds the last lines only.
-        assert!(!t.0.lock().unwrap().parser.screen().contents().contains("line10\n"));
+        assert!(!t
+            .0
+            .lock()
+            .unwrap()
+            .parser
+            .screen()
+            .contents()
+            .contains("line10\n"));
         // Further back than one screen height (vt100 0.15 panicked here).
         assert_eq!(t.scroll(20), 20);
         let screen = t.0.lock().unwrap().parser.screen().contents();
@@ -581,6 +631,41 @@ mod tests {
         assert_eq!(t.title().as_deref(), Some("my-title"));
         assert_eq!(t.take_request().as_deref(), Some("shell"));
         assert_eq!(t.take_request(), None);
+    }
+
+    fn wait_for(t: &Term, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let screen = t.0.lock().unwrap().parser.screen().contents();
+            if screen.contains(what) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {what:?} in {screen}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A program that turns on the kitty protocol gets Shift+Enter as
+    /// CSI 13;2u; once it is gone (without popping its flags), the shell
+    /// gets a plain Enter again. `set -m`: job control, as in an
+    /// interactive shell, puts each program in its own process group.
+    #[test]
+    fn key_protocol_follows_the_foreground_program() {
+        let t = sh(
+            "set -m; sh -c 'printf \"\\033[>1u\"; echo ready; read x; echo got'; echo back; read y; echo done",
+            12,
+            &[],
+        );
+        let shift_enter = || assert!(t.key("enter".into(), String::new(), keys::SHIFT as isize));
+        wait_for(&t, "ready");
+        shift_enter();
+        // The tty echoes the escape as ^[.
+        wait_for(&t, "^[[13;2u");
+        assert!(t.write_text("\n".into()));
+        wait_for(&t, "back");
+        shift_enter();
+        wait_for(&t, "done");
+        wait_exit(&t);
     }
 
     #[test]

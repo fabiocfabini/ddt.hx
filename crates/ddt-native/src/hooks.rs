@@ -1,6 +1,7 @@
 //! What the VT100 parser hands back besides the screen: answers to terminal
 //! queries (crossterm and other TUIs wait for them at start-up), host
-//! requests, the window title and OSC 52 copies.
+//! requests, the window title, OSC 52 copies and the key encodings the
+//! program asks for.
 
 use base64::Engine;
 
@@ -29,10 +30,43 @@ pub struct Hooks {
     pub title: Option<String>,
     /// The last text copied with OSC 52 and not yet taken.
     pub clipboard: Option<String>,
+    /// Kitty keyboard protocol flags, as a stack (`CSI > f u` pushes).
+    pub kitty_stack: Vec<u16>,
+    /// xterm modifyOtherKeys level.
+    pub modify_other_keys: u16,
+    /// Set when the program changes either; the terminal then notes which
+    /// program did.
+    pub protocol_changed: bool,
+}
+
+/// Kitty's stack depth limit; older entries are dropped.
+const KITTY_STACK_MAX: usize = 16;
+
+impl Hooks {
+    pub fn kitty_flags(&self) -> u16 {
+        self.kitty_stack.last().copied().unwrap_or(0)
+    }
+
+    pub fn protocol(&self) -> crate::keys::Protocol {
+        crate::keys::Protocol {
+            kitty: self.kitty_flags(),
+            modify_other_keys: self.modify_other_keys,
+        }
+    }
+
+    /// Back to the legacy encodings (the program that asked is gone).
+    pub fn reset_protocol(&mut self) {
+        self.kitty_stack.clear();
+        self.modify_other_keys = 0;
+    }
 }
 
 fn first(params: &[&[u16]]) -> u16 {
     params.first().and_then(|p| p.first()).copied().unwrap_or(0)
+}
+
+fn nth(params: &[&[u16]], i: usize) -> Option<u16> {
+    params.get(i).and_then(|p| p.first()).copied()
 }
 
 impl vt100::Callbacks for Hooks {
@@ -49,6 +83,44 @@ impl vt100::Callbacks for Hooks {
             (None, 'c', 0) => self.replies.extend_from_slice(b"\x1b[?62;22c"),
             // Secondary device attributes.
             (Some(b'>'), 'c', 0) => self.replies.extend_from_slice(b"\x1b[>1;10;0c"),
+            // Kitty keyboard protocol: query, push, pop, set.
+            (Some(b'?'), 'u', _) => self
+                .replies
+                .extend_from_slice(format!("\x1b[?{}u", self.kitty_flags()).as_bytes()),
+            (Some(b'>'), 'u', flags) => {
+                if self.kitty_stack.len() >= KITTY_STACK_MAX {
+                    self.kitty_stack.remove(0);
+                }
+                self.kitty_stack.push(flags);
+                self.protocol_changed = true;
+            }
+            (Some(b'<'), 'u', n) => {
+                let n = (n.max(1) as usize).min(self.kitty_stack.len());
+                self.kitty_stack.truncate(self.kitty_stack.len() - n);
+                self.protocol_changed = true;
+            }
+            (Some(b'='), 'u', flags) => {
+                let cur = self.kitty_flags();
+                let new = match nth(params, 1).unwrap_or(1) {
+                    2 => cur | flags,
+                    3 => cur & !flags,
+                    _ => flags,
+                };
+                match self.kitty_stack.last_mut() {
+                    Some(top) => *top = new,
+                    None => self.kitty_stack.push(new),
+                }
+                self.protocol_changed = true;
+            }
+            // modifyOtherKeys: CSI > 4 ; n m sets, CSI > 4 m / CSI > 4 n resets.
+            (Some(b'>'), 'm', 4) => {
+                self.modify_other_keys = nth(params, 1).unwrap_or(0);
+                self.protocol_changed = true;
+            }
+            (Some(b'>'), 'n', 4) => {
+                self.modify_other_keys = 0;
+                self.protocol_changed = true;
+            }
             // Status report: OK.
             (None, 'n', 5) => self.replies.extend_from_slice(b"\x1b[0n"),
             // Cursor position, as the screen is at this point of the output.
@@ -112,6 +184,41 @@ mod tests {
         let mut p = parser();
         p.process(b"plain text");
         assert!(p.callbacks().replies.is_empty());
+    }
+
+    #[test]
+    fn tracks_kitty_flags() {
+        let mut p = parser();
+        p.process(b"\x1b[?u");
+        assert_eq!(p.callbacks().replies, b"\x1b[?0u");
+        p.process(b"\x1b[>5u");
+        assert_eq!(p.callbacks().kitty_flags(), 5);
+        assert!(p.callbacks().protocol_changed);
+        p.process(b"\x1b[?u");
+        assert_eq!(p.callbacks().replies, b"\x1b[?0u\x1b[?5u");
+        p.process(b"\x1b[>1u\x1b[=8;2u");
+        assert_eq!(p.callbacks().kitty_flags(), 9);
+        p.process(b"\x1b[=1;3u");
+        assert_eq!(p.callbacks().kitty_flags(), 8);
+        p.process(b"\x1b[<u");
+        assert_eq!(p.callbacks().kitty_flags(), 5);
+        // Popping more than was pushed empties the stack.
+        p.process(b"\x1b[<9u");
+        assert_eq!(p.callbacks().kitty_flags(), 0);
+        // SGR is untouched by all this.
+        p.process(b"\x1b[1mx");
+        assert!(p.screen().cell(0, 0).unwrap().bold());
+    }
+
+    #[test]
+    fn tracks_modify_other_keys() {
+        let mut p = parser();
+        p.process(b"\x1b[>4;2m");
+        assert_eq!(p.callbacks().modify_other_keys, 2);
+        p.process(b"\x1b[>4m");
+        assert_eq!(p.callbacks().modify_other_keys, 0);
+        p.process(b"\x1b[>4;1m\x1b[>4n");
+        assert_eq!(p.callbacks().modify_other_keys, 0);
     }
 
     #[test]
